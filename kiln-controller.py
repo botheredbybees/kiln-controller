@@ -49,7 +49,7 @@ try:
     display_scale()
 except ValueError as e:
     sys.exit("config.py: %s" % e)
-from oven import SimulatedOven, RealOven, Profile
+from oven import SimulatedOven, RealOven, Profile, OvenBusyError
 from ovenWatcher import OvenWatcher
 from scheduler import Scheduler
 from tuner import Tuner, DEFAULT_METHOD
@@ -138,6 +138,9 @@ def handle_api():
 
         try:
             started = start_run(wanted, startat)
+        except OvenBusyError as e:
+            log.error("api run of profile %s rejected: %s" % (wanted, e))
+            return {"success": False, "error": str(e)}
         except ValueError as e:
             return {"success": False, "error": str(e)}
         if not started:
@@ -1510,6 +1513,7 @@ def start_run(wanted, startat=0, allow_seek=None):
     the beginning regardless of the current kiln temperature.
     returns True if the run started, False if the profile was not found.
     raises ValueError, without starting, if the profile data is invalid.
+    raises OvenBusyError if the oven is not idle.
     """
     if allow_seek is None:
         allow_seek = True
