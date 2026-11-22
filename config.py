@@ -196,6 +196,12 @@ emergency_shutoff_temp = 2264  # cone 7
 emergency_heat_rate = 23  # degrees per hour (display scale)
 emergency_heat_rate_window = 22.5  # minutes
 
+# the PID auto-tuner (web interface) drives the relay itself and is not
+# covered by the emergency checks above, so it has its own limit: a tune
+# (heating plus cooling) that runs longer than this many minutes is
+# stopped and the relay is switched off.
+tuner_max_minutes = 480
+
 # If the current temperature is outside the pid control window,
 # delay the schedule until it does back inside. This allows for heating
 # and cooling as fast as possible and not continuing until temp is reached.
