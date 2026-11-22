@@ -402,6 +402,27 @@ def test_end_reasons_keep_only_recent_runs(no_auto_restarts):
     assert 30 in oven.end_reasons and 1 not in oven.end_reasons
 
 
+def test_stop_takes_the_oven_out_of_tuning(no_auto_restarts):
+    """the tuner's loop ends when oven.state is no longer TUNING, so the
+    main Stop button must change it"""
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.state = "TUNING"
+    oven.abort_run()
+    assert oven.state != "TUNING"
+
+
+def test_new_run_is_refused_while_tuning(no_auto_restarts):
+    """with the run guard a run request cannot take the oven out of TUNING:
+    it is refused and the tune carries on. Stop is how a tune is ended."""
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.state = "TUNING"
+    with pytest.raises(oven_module().OvenBusyError):
+        oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    assert oven.state == "TUNING"
+
+
 def test_get_state():
     oven = Oven()
     state = oven.get_state()
