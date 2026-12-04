@@ -1,7 +1,9 @@
 #!/usr/bin/env python
 
 import time
+import atexit
 import os
+import signal
 import sys
 import csv
 import logging
@@ -40,7 +42,7 @@ sys.path.insert(0, script_dir + "/lib/")
 profile_path = config.kiln_profiles_directory
 
 from temp import f_to_c, c_to_f, to_c
-from oven import SimulatedOven, RealOven, Profile
+from oven import SimulatedOven, RealOven, Profile, OvenBusyError
 from ovenWatcher import OvenWatcher
 from scheduler import Scheduler
 from tuner import Tuner, DEFAULT_METHOD
@@ -127,8 +129,12 @@ def handle_api():
         if "startat" in bottle.request.json:
             startat = bottle.request.json["startat"]
 
-        if not start_run(wanted, startat):
-            return {"success": False, "error": "profile %s not found" % wanted}
+        try:
+            if not start_run(wanted, startat):
+                return {"success": False, "error": "profile %s not found" % wanted}
+        except OvenBusyError as e:
+            log.error("api run of profile %s rejected: %s" % (wanted, e))
+            return {"success": False, "error": str(e)}
 
     # schedule a kiln run for a future date and time
     if bottle.request.json["cmd"] == "schedule":
@@ -1528,6 +1534,7 @@ def start_run(wanted, startat=0, allow_seek=None):
     allow_seek=False for scheduled runs so they always start from
     the beginning regardless of the current kiln temperature.
     returns True if the run started, False if the profile was not found.
+    raises OvenBusyError if the oven is not idle.
     """
     if allow_seek is None:
         allow_seek = True
@@ -2627,7 +2634,21 @@ def get_config():
     )
 
 
+def exit_signal_handler(signum, frame):
+    """SIGTERM and SIGINT: force the heater off, then exit cleanly."""
+    oven.shutdown()
+    sys.exit(0)
+
+
 def main():
+    # Turn the heater off whenever the process gets to run code on its way
+    # out: normal exit (atexit), SIGTERM, SIGINT, or an unhandled exception
+    # (the finally below). Nothing can be done here about SIGKILL, power
+    # loss or a hung process; those need a hardware cut-off. See #189.
+    atexit.register(oven.shutdown)
+    signal.signal(signal.SIGTERM, exit_signal_handler)
+    signal.signal(signal.SIGINT, exit_signal_handler)
+
     ip = "0.0.0.0"
     port = config.listening_port
     log.info("listening on %s:%d" % (ip, port))
@@ -2649,7 +2670,10 @@ def main():
     # (the journal snapshot machinery above stays for log diagnostics.)
 
     server = WSGIServer((ip, port), app, handler_class=WebSocketHandler)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        oven.shutdown()
 
 
 if __name__ == "__main__":

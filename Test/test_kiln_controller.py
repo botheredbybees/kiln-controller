@@ -43,6 +43,9 @@ class StubOven:
     def abort_run(self):
         pass
 
+    def shutdown(self):
+        pass
+
     def get_display_pidstats(self):
         return {"ispoint": 0, "setpoint": 0, "err": 0, "pid": 0, "p": 0, "i": 0, "d": 0}
 
@@ -1675,6 +1678,52 @@ def test_handle_api_run_success(monkeypatch):
     assert calls == ["cone-05"]
 
 
+@pytest.fixture
+def real_oven(monkeypatch):
+    """a real (unthreaded) Oven in place of the stub, so the state
+    guard in run_profile is exercised rather than faked"""
+    monkeypatch.setattr(config, "automatic_restarts", False)
+    real = oven.Oven()
+    sensor = types.SimpleNamespace(temperature=lambda: 20, status=None)
+    real.board = types.SimpleNamespace(temp_sensor=sensor)
+    monkeypatch.setattr(controller, "oven", real)
+    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
+    emitted = []
+    monkeypatch.setattr(
+        controller.alert_manager, "emit", lambda alert_id, context=None: emitted.append(alert_id)
+    )
+    real.emitted = emitted
+    return real
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "PAUSED", "TUNING"])
+def test_handle_api_run_rejected_unless_idle(real_oven, state, monkeypatch, caplog):
+    real_oven.state = state
+    seq = real_oven.run_sequence
+    with caplog.at_level("WARNING"):
+        resp = api_call({"cmd": "run", "profile": "cone-05"}, monkeypatch)
+    assert resp == {"success": False, "error": "cannot run, oven state is %s" % state}
+    assert real_oven.state == state
+    assert real_oven.run_sequence == seq
+    assert real_oven.emitted == []  # no run_started alert for a run that did not start
+    assert "cannot run, oven state is %s" % state in caplog.text
+
+
+def test_handle_api_run_allowed_when_idle(real_oven, monkeypatch):
+    resp = api_call({"cmd": "run", "profile": "cone-05"}, monkeypatch)
+    assert resp == {"success": True}
+    assert real_oven.state == "RUNNING"
+    assert real_oven.emitted == ["run_started"]
+
+
+def test_handle_api_run_allowed_again_after_stop(real_oven, monkeypatch):
+    assert api_call({"cmd": "run", "profile": "cone-05"}, monkeypatch) == {"success": True}
+    assert api_call({"cmd": "stop"}, monkeypatch) == {"success": True}
+    assert api_call({"cmd": "run", "profile": "cone-05"}, monkeypatch) == {"success": True}
+    assert real_oven.state == "RUNNING"
+
+
 def test_handle_api_run_missing_profile(monkeypatch):
     monkeypatch.setattr(controller, "find_profile", lambda name: None)
     resp = api_call({"cmd": "run", "profile": "nope"}, monkeypatch)
@@ -1952,6 +2001,25 @@ def test_handle_control_run_and_stop(monkeypatch):
     assert stops == [True]
 
 
+def test_handle_control_run_rejected_while_running(real_oven, monkeypatch, caplog):
+    real_oven.state = "RUNNING"
+    seq = real_oven.run_sequence
+    recorded = []
+    ws = FakeWebSocket(
+        [json.dumps({"cmd": "RUN", "profile": {"name": "cone-05", "data": [[0, 200]]}})]
+    )
+    monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
+    monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: recorded.append(profile))
+
+    with caplog.at_level("ERROR"):
+        controller.handle_control()
+
+    assert real_oven.state == "RUNNING"
+    assert real_oven.run_sequence == seq
+    assert recorded == []  # the watcher must not start recording a run that was refused
+    assert "cannot run, oven state is RUNNING" in caplog.text
+
+
 def test_handle_control_run_without_profile_is_ignored(monkeypatch):
     """a RUN with no profile used to raise NameError on an undefined
     variable and kill the websocket silently"""
@@ -2067,6 +2135,9 @@ def test_main_starts_server(monkeypatch):
 
     monkeypatch.setattr(controller, "WSGIServer", FakeServer)
     monkeypatch.setattr(controller, "scheduler", types.SimpleNamespace(fire_due=lambda: None))
+    # main() installs process-wide exit hooks; keep them out of the test runner
+    monkeypatch.setattr(controller.atexit, "register", lambda f, *a: None)
+    monkeypatch.setattr(controller.signal, "signal", lambda sig, h: None)
 
     ran = []
 
@@ -2084,6 +2155,97 @@ def test_main_starts_server(monkeypatch):
     assert captured["handler"] == controller.WebSocketHandler
     assert captured["served"] is True
     assert ran == [True]
+
+
+class FakePin:
+    def __init__(self):
+        self.value = None
+
+
+def _real_output_with_fake_pin(monkeypatch):
+    """a real oven.Output driving a fake pin, wrapped in a stand-in for
+    RealOven so the exit paths can be checked against the pin level."""
+    monkeypatch.setattr(config, "gpio_heat_invert", False, raising=False)
+    monkeypatch.setattr(config, "gpio_heat", 23, raising=False)
+    monkeypatch.setattr(
+        oven,
+        "digitalio",
+        types.SimpleNamespace(
+            DigitalInOut=lambda pin: FakePin(),
+            Direction=types.SimpleNamespace(OUTPUT=1),
+        ),
+    )
+    out = oven.Output()
+    out.heat(0)
+    assert out.heater.value is True
+    return types.SimpleNamespace(output=out, shutdown=out.shutdown)
+
+
+def _patch_main(monkeypatch, serve):
+    class FakeServer:
+        def __init__(self, ip_port, app, handler_class=None):
+            pass
+
+        def serve_forever(self):
+            serve()
+
+    monkeypatch.setattr(controller, "WSGIServer", FakeServer)
+    monkeypatch.setattr(controller, "gevent", types.SimpleNamespace(spawn_later=lambda *a: None))
+    registered = []
+    monkeypatch.setattr(controller.atexit, "register", lambda f, *a: registered.append(f))
+    handlers = {}
+    monkeypatch.setattr(controller.signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
+    return registered, handlers
+
+
+def test_main_registers_exit_hooks_and_signal_handlers(monkeypatch):
+    fake = _real_output_with_fake_pin(monkeypatch)
+    monkeypatch.setattr(controller, "oven", fake)
+    registered, handlers = _patch_main(monkeypatch, lambda: None)
+
+    controller.main()
+
+    assert registered == [fake.shutdown]
+    assert set(handlers) == {controller.signal.SIGTERM, controller.signal.SIGINT}
+    registered[0]()  # what atexit would run
+    assert fake.output.heater.value is False
+
+
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGINT"])
+def test_exit_signal_handler_turns_heater_off_and_exits_cleanly(monkeypatch, signame):
+    fake = _real_output_with_fake_pin(monkeypatch)
+    monkeypatch.setattr(controller, "oven", fake)
+    _, handlers = _patch_main(monkeypatch, lambda: None)
+    controller.main()
+
+    handler = handlers[getattr(controller.signal, signame)]
+    with pytest.raises(SystemExit) as excinfo:
+        handler(getattr(controller.signal, signame), None)
+    assert excinfo.value.code == 0
+    assert fake.output.heater.value is False
+
+
+def test_main_turns_heater_off_when_server_raises(monkeypatch):
+    fake = _real_output_with_fake_pin(monkeypatch)
+    monkeypatch.setattr(controller, "oven", fake)
+
+    def boom():
+        raise RuntimeError("server died")
+
+    _patch_main(monkeypatch, boom)
+
+    with pytest.raises(RuntimeError, match="server died"):
+        controller.main()
+    assert fake.output.heater.value is False
+
+
+def test_main_turns_heater_off_when_server_returns(monkeypatch):
+    fake = _real_output_with_fake_pin(monkeypatch)
+    monkeypatch.setattr(controller, "oven", fake)
+    _patch_main(monkeypatch, lambda: None)
+
+    controller.main()
+    assert fake.output.heater.value is False
 
 
 def test_controller_uses_real_oven_when_not_simulated(monkeypatch):

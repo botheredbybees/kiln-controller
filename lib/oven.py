@@ -35,6 +35,12 @@ class RestartRetry(Exception):
     and retry on a later tick without logging an error every second."""
 
 
+class OvenBusyError(Exception):
+    """a run was requested while the oven is not idle (a firing, a pause
+    or the autotuner is in progress). run_profile() refuses rather than
+    silently replacing the firing under the live control thread."""
+
+
 class Duplogger:
     def __init__(self):
         self.log = logging.getLogger("%s.dupfree" % (__name__))
@@ -62,15 +68,33 @@ class Output(object):
         self.heater.direction = digitalio.Direction.OUTPUT
         self.off = config.gpio_heat_invert
         self.on = not self.off
+        self.shut_down = False
 
     def heat(self, sleepfor):
-        self.heater.value = self.on
+        # once shutdown() has run the heater stays off, even if the control
+        # thread is still inside its loop while the process exits
+        self.heater.value = self.off if self.shut_down else self.on
         time.sleep(sleepfor)
 
     def cool(self, sleepfor):
         """no active cooling, so sleep"""
         self.heater.value = self.off
         time.sleep(sleepfor)
+
+    def shutdown(self):
+        """drive the heater pin to its off state and keep it there. safe to
+        call more than once, from any thread or a signal handler, and it
+        never raises. there is deliberately no lock: a signal handler must
+        not wait on a lock that the interrupted thread holds.
+
+        This only helps when the process gets to run code on its way out
+        (normal exit, SIGTERM, SIGINT, an unhandled exception). It cannot
+        help after SIGKILL, power loss, or a hung process."""
+        self.shut_down = True
+        try:
+            self.heater.value = self.off
+        except Exception:
+            log.error("could not drive the heater pin off", exc_info=True)
 
 
 # wrapper for blinka board
@@ -130,6 +154,11 @@ class TempSensor(threading.Thread):
         self.time_step = config.sensor_time_wait
         self.status = ThermocoupleTracker()
 
+    def seconds_since_good_read(self):
+        """seconds since this sensor last produced a valid reading.
+        a sensor that cannot go stale (the simulator) reports 0."""
+        return 0
+
 
 class TempSensorSimulated(TempSensor):
     """Simulates a temperature sensor"""
@@ -155,6 +184,10 @@ class TempSensorReal(TempSensor):
         self.temptracker = TempTracker()
         self.spi_setup()
         self.cs = digitalio.DigitalInOut(config.spi_cs)
+        # time of the last good read. starts at creation so a sensor that
+        # never produces a value also goes stale. monotonic, so a clock
+        # change cannot hide or fake staleness.
+        self.last_good_read = time.monotonic()
 
     def spi_setup(self):
         if (
@@ -193,17 +226,27 @@ class TempSensorReal(TempSensor):
                 # diagnosed from the log.
                 log.error("Problem reading temp %s" % (detail), exc_info=True)
                 self.status.bad()
+        except Exception:
+            # anything else (an OSError from the spi layer, say) is a
+            # failed read too. letting it escape ends the sensor thread,
+            # which freezes the temperature at its last median.
+            log.error("Unexpected error reading temp", exc_info=True)
+            self.status.bad()
         return None
 
     def temperature(self):
         """average temp over a duty cycle"""
         return self.temptracker.get_avg_temp()
 
+    def seconds_since_good_read(self):
+        return time.monotonic() - self.last_good_read
+
     def run(self):
         while True:
             temp = self.get_temperature()
             if temp:
                 self.temptracker.add(temp)
+                self.last_good_read = time.monotonic()
             time.sleep(self.sleeptime)
 
 
@@ -433,6 +476,15 @@ class Oven(threading.Thread):
         # outage left an unresumed firing behind
         self.restart_outage_checked = False
         self.cooled_safe_armed_for = None
+        # serialises everything that moves the oven between states or
+        # writes the restart file: run_profile, abort_run, save_state and
+        # the idle-tick resume. reentrant because abort_run saves and
+        # automatic_restart runs run_profile.
+        self._state_lock = threading.RLock()
+        # True when the last attempt to write the restart file failed, so
+        # the file on disk may still describe a firing that has ended and
+        # must not be resumed
+        self.restart_file_stale = False
         self.reset()
         # each firing gets an increasing run_sequence. ended_run_sequence
         # remembers the highest sequence that has finished so scheduled
@@ -441,6 +493,10 @@ class Oven(threading.Thread):
         self.run_sequence = 0
         self.ended_run_sequence = 0
         self.idle_since = time.time()
+
+    def shutdown(self):
+        """force the heater off because the process is exiting. nothing
+        to do for an oven with no real output; RealOven overrides this."""
 
     def reset(self):
         self.cost = 0
@@ -499,6 +555,16 @@ class Oven(threading.Thread):
             self.heat_rate = ((temp2 - temp1) / (time2 - time1)) * 3600
 
     def run_profile(self, profile, startat=0, allow_seek=True):
+        with self._state_lock:
+            # reset() below wipes the pid, cost and profile of whatever is
+            # running while the control thread still drives the relay
+            # from them, and the old firing would end with no abort or
+            # alert. refuse unless idle.
+            if self.state != "IDLE":
+                raise OvenBusyError("cannot run, oven state is %s" % (self.state))
+            self._run_profile_locked(profile, startat, allow_seek)
+
+    def _run_profile_locked(self, profile, startat, allow_seek):
         log.debug("run_profile run on thread" + threading.current_thread().name)
         runtime = startat * 60
         if allow_seek:
@@ -528,6 +594,14 @@ class Oven(threading.Thread):
         tell a clean finish from a failure: 'completed' (schedule ran to
         its end), 'stopped' (user or api requested stop), anything else
         is treated as an abort worth alerting on."""
+        # the lock spans reset() through the save so the idle tick cannot
+        # see an IDLE oven whose restart file still says RUNNING, and a
+        # save the oven thread started earlier cannot land after this one
+        with self._state_lock:
+            context, was_active = self._end_run_locked(reason)
+        self.end_of_run(reason, context, was_active)
+
+    def _end_run_locked(self, reason):
         # capture run context before reset() clears it
         context = {
             "profile": self.profile.name if self.profile else None,
@@ -553,8 +627,18 @@ class Oven(threading.Thread):
                     watcher.started = None
         except Exception:
             pass
-        self.save_automatic_restart_state()
-        self.end_of_run(reason, context, was_active)
+        # a failed save (disk full, read-only) must not skip end_of_run.
+        # the file may still say RUNNING, so mark it stale: the idle tick
+        # must not resume a firing that was ended.
+        try:
+            self.save_automatic_restart_state()
+        except Exception as e:
+            self.restart_file_stale = True
+            log.error(
+                "COULD NOT SAVE RESTART STATE after ending the run, the state file may still "
+                "say RUNNING (automatic restart is blocked until a save succeeds): %s" % (e)
+            )
+        return context, was_active
 
     def end_of_run(self, reason, context, was_active):
         """emit lifecycle alerts for a just-ended run and arm the
@@ -643,6 +727,17 @@ class Oven(threading.Thread):
             self._emit("tc_failure", error_percent=error_percent)
             if config.ignore_tc_too_many_errors == False:
                 self.abort_run(reason="too many thermocouple errors")
+
+        # a sensor thread that died, or never got a reading, leaves the
+        # last (or a zero) temperature in place with no errors counted.
+        # getattr: a config.py from before this setting must stay protected.
+        stale_limit = getattr(config, "emergency_stale_reading_seconds", 30)
+        stale_for = self.board.temp_sensor.seconds_since_good_read()
+        if stale_limit and stale_for > stale_limit:
+            log.info("emergency!!! no valid temperature reading for %d seconds" % stale_for)
+            self._emit("tc_failure", stale_seconds=round(stale_for))
+            if getattr(config, "ignore_tc_stale_reading", False) == False:
+                self.abort_run(reason="temperature reading stale")
 
         self.check_heat_rate_emergency()
 
@@ -941,6 +1036,14 @@ class Oven(threading.Thread):
         return display_pidstats(self.pid.pidstats)
 
     def save_state(self):
+        # one writer at a time, and the snapshot is taken inside the lock:
+        # a save that started before a STOP must not land after it with
+        # the state it saw before the stop.
+        with self._state_lock:
+            self._save_state_locked()
+            self.restart_file_stale = False
+
+    def _save_state_locked(self):
         # atomic write (tmp + rename) with fsync: a power cut mid-write
         # must leave either the previous state or the new one, never a
         # truncated file that can never resume.
@@ -998,6 +1101,9 @@ class Oven(threading.Thread):
     def should_i_automatic_restart(self):
         # only automatic restart if the feature is enabled
         if not config.automatic_restarts == True:
+            return False
+        if self.restart_file_stale:
+            duplog.info("automatic restart blocked. the last state file save failed.")
             return False
         if self.state_file_is_old():
             duplog.info("automatic restart not possible. state file does not exist or is too old.")
@@ -1233,8 +1339,12 @@ class Oven(threading.Thread):
             if not self.restart_outage_checked:
                 self.restart_outage_checked = True
                 self.check_unresumed_outage()
-            if self.should_i_automatic_restart() == True:
-                self.automatic_restart()
+            # under the lock, and re-checking the state, so a firing that
+            # is being stopped (or started) on the API thread is never
+            # resumed from a restart file that is about to be rewritten
+            with self._state_lock:
+                if self.state == "IDLE" and self.should_i_automatic_restart() == True:
+                    self.automatic_restart()
             self.check_safety_detectors()
             self.check_cooled_safe()
             time.sleep(1)
@@ -1430,6 +1540,9 @@ class RealOven(Oven):
     def reset(self):
         super().reset()
         self.output.cool(0)
+
+    def shutdown(self):
+        self.output.shutdown()
 
     def heat_then_cool(self):
         pid = self.pid.compute(

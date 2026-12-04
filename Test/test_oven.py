@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import sys
+import threading
 import time
 import types
 
@@ -18,6 +19,7 @@ from lib.oven import (
     RestartRetry,
     SimulatedOven,
     TempSensorReal,
+    TempSensorSimulated,
     TempTracker,
     ThermocoupleTracker,
 )
@@ -50,6 +52,9 @@ class FakeTempSensor:
 
     def temperature(self):
         return self.temp
+
+    def seconds_since_good_read(self):
+        return 0
 
 
 class FakeBoard:
@@ -343,6 +348,7 @@ def test_run_sequence_increments_and_run_id_in_status(no_auto_restarts):
     oven.run_profile(get_profile(), startat=0, allow_seek=False)
     assert oven.run_sequence == 1
     assert oven.get_state()["run_id"] == 1
+    oven.abort_run()
     oven.run_profile(get_profile(), startat=0, allow_seek=False)
     assert oven.run_sequence == 2
     assert oven.get_state()["run_id"] == 2
@@ -1660,6 +1666,193 @@ def test_get_temperature_error_marks_bad(monkeypatch):
     assert sensor.status.bad_calls == 1
 
 
+def test_get_temperature_unexpected_error_marks_bad():
+    # an OSError from the spi layer is not a ThermocoupleError, but it
+    # must still be a failed read and must not escape
+    sensor = make_sensor(error=OSError("spi transfer failed"))
+    assert sensor.get_temperature() is None
+    assert sensor.status.good_calls == 0
+    assert sensor.status.bad_calls == 1
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_sensor_thread_survives_unexpected_read_error():
+    # raw_temp returns a value three times, then raises OSError for good.
+    # the thread used to die on the first OSError, leaving the last
+    # median in place and the error tracker at 0 percent.
+    readings = [500.0, 500.0, 500.0]
+    stop = threading.Event()
+
+    def raw_temp():
+        if stop.is_set():
+            raise SystemExit  # not an Exception, so it ends the thread for cleanup
+        if readings:
+            return readings.pop()
+        raise OSError("spi transfer failed")
+
+    sensor = TempSensorReal.__new__(TempSensorReal)
+    threading.Thread.__init__(sensor)
+    sensor.daemon = True
+    sensor.status = ThermocoupleTracker()
+    sensor.temptracker = TempTracker()
+    sensor.sleeptime = 0.001
+    sensor.last_good_read = time.monotonic()
+    sensor.raw_temp = raw_temp
+    sensor.start()
+
+    deadline = time.monotonic() + 5
+    while not sensor.status.over_error_limit() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    try:
+        assert sensor.is_alive()
+        assert sensor.temperature() == 500.0
+        assert sensor.status.over_error_limit()
+    finally:
+        stop.set()
+        sensor.join(5)
+
+
+def test_sensor_seconds_since_good_read():
+    sensor = make_sensor()
+    sensor.last_good_read = time.monotonic() - 42
+    assert 42 <= sensor.seconds_since_good_read() < 47
+
+
+def test_sensor_run_records_good_read_time(monkeypatch):
+    sensor = make_sensor(120.0)
+    sensor.temptracker = TempTracker()
+    sensor.sleeptime = 0
+    sensor.last_good_read = time.monotonic() - 100
+
+    def stop(_secs):
+        raise StopIteration
+
+    monkeypatch.setattr(time, "sleep", stop)
+    with pytest.raises(StopIteration):
+        sensor.run()
+    assert sensor.seconds_since_good_read() < 5
+
+
+def test_sensor_run_failed_read_does_not_refresh_good_read_time(monkeypatch):
+    sensor = make_sensor(error=OSError("spi transfer failed"))
+    sensor.temptracker = TempTracker()
+    sensor.sleeptime = 0
+    sensor.last_good_read = time.monotonic() - 100
+
+    def stop(_secs):
+        raise StopIteration
+
+    monkeypatch.setattr(time, "sleep", stop)
+    with pytest.raises(StopIteration):
+        sensor.run()
+    assert sensor.seconds_since_good_read() >= 100
+
+
+def test_simulated_sensor_is_never_stale():
+    assert TempSensorSimulated().seconds_since_good_read() == 0
+
+
+########################################################################
+# Stale temperature readings abort the run
+########################################################################
+
+
+class StaleFakeSensor(FakeTempSensor):
+    def __init__(self, temp, stale_for):
+        FakeTempSensor.__init__(self, temp)
+        self.stale_for = stale_for
+
+    def seconds_since_good_read(self):
+        return self.stale_for
+
+
+def _running_oven_with_stale_sensor(stale_for):
+    oven = Oven()
+    oven.board = FakeBoard(500)
+    oven.board.temp_sensor = StaleFakeSensor(500, stale_for)
+    oven.state = "RUNNING"
+    return oven
+
+
+def test_reset_if_emergency_stale_reading_aborts(no_auto_restarts, monkeypatch):
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30)
+    monkeypatch.setattr(config, "ignore_tc_stale_reading", False)
+    monkeypatch.setattr(config, "emergency_heat_rate", 0)
+    oven = _running_oven_with_stale_sensor(31)
+    oven.reset_if_emergency()
+    assert oven.state == "IDLE"
+
+
+def test_reset_if_emergency_fresh_reading_keeps_running(no_auto_restarts, monkeypatch):
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30)
+    monkeypatch.setattr(config, "ignore_tc_stale_reading", False)
+    monkeypatch.setattr(config, "emergency_heat_rate", 0)
+    oven = _running_oven_with_stale_sensor(29)
+    oven.reset_if_emergency()
+    assert oven.state == "RUNNING"
+
+
+def test_reset_if_emergency_stale_reading_ignored_when_told_to(no_auto_restarts, monkeypatch):
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30)
+    monkeypatch.setattr(config, "ignore_tc_stale_reading", True)
+    monkeypatch.setattr(config, "emergency_heat_rate", 0)
+    oven = _running_oven_with_stale_sensor(3600)
+    oven.reset_if_emergency()
+    assert oven.state == "RUNNING"
+
+
+def test_reset_if_emergency_stale_reading_emits_alert(no_auto_restarts, monkeypatch):
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30)
+    monkeypatch.setattr(config, "ignore_tc_stale_reading", True)
+    monkeypatch.setattr(config, "emergency_heat_rate", 0)
+    oven = _running_oven_with_stale_sensor(120)
+    emitted = []
+    oven.alert_manager = types.SimpleNamespace(
+        emit=lambda alert_id, context=None: emitted.append((alert_id, context))
+    )
+    oven.reset_if_emergency()
+    assert [alert_id for alert_id, _ in emitted] == ["tc_failure"]
+
+
+def test_reset_if_emergency_simulated_sensor_never_stale(no_auto_restarts, monkeypatch):
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30)
+    monkeypatch.setattr(config, "ignore_tc_stale_reading", False)
+    monkeypatch.setattr(config, "emergency_heat_rate", 0)
+    oven = SimulatedOven()
+    oven.state = "RUNNING"
+    oven.reset_if_emergency()
+    assert oven.state == "RUNNING"
+
+
+def test_reset_if_emergency_no_reading_since_start_aborts(no_auto_restarts, monkeypatch):
+    # no good read has ever arrived: the sensor's baseline is its start
+    # time, so a sensor that never produces a value goes stale too
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30)
+    monkeypatch.setattr(config, "ignore_tc_stale_reading", False)
+    monkeypatch.setattr(config, "emergency_heat_rate", 0)
+    sensor = make_sensor()
+    sensor.status = ThermocoupleTracker()
+    sensor.temptracker = TempTracker()
+    sensor.last_good_read = time.monotonic() - 31
+    oven = Oven()
+    oven.board = types.SimpleNamespace(temp_sensor=sensor)
+    oven.state = "RUNNING"
+    assert sensor.temperature() == 0  # what the control loop would see
+    oven.reset_if_emergency()
+    assert oven.state == "IDLE"
+
+
+def test_reset_if_emergency_missing_stale_setting_uses_default(no_auto_restarts, monkeypatch):
+    # an older config.py without the new settings must still be protected
+    monkeypatch.delattr(config, "emergency_stale_reading_seconds", raising=False)
+    monkeypatch.delattr(config, "ignore_tc_stale_reading", raising=False)
+    monkeypatch.setattr(config, "emergency_heat_rate", 0)
+    oven = _running_oven_with_stale_sensor(3600)
+    oven.reset_if_emergency()
+    assert oven.state == "IDLE"
+
+
 ########################################################################
 # Thermocouple errors
 ########################################################################
@@ -1740,7 +1933,9 @@ def test_reset_if_emergency_too_many_errors(no_auto_restarts, monkeypatch):
     oven.state = "RUNNING"
     status = types.SimpleNamespace(over_error_limit=lambda: True)
     oven.board = types.SimpleNamespace(
-        temp_sensor=types.SimpleNamespace(temperature=lambda: 100, status=status)
+        temp_sensor=types.SimpleNamespace(
+            temperature=lambda: 100, status=status, seconds_since_good_read=lambda: 0
+        )
     )
     oven.reset_if_emergency()
     assert oven.state == "IDLE"
@@ -1877,6 +2072,89 @@ def test_output_heater_cycles(monkeypatch):
     assert out.heater.value is True
     out.cool(0)
     assert out.heater.value is False
+
+
+@pytest.mark.parametrize("invert", [False, True])
+def test_output_shutdown_drives_pin_off(monkeypatch, invert):
+    _patch_hardware_deps(monkeypatch)
+    monkeypatch.setattr(config, "gpio_heat_invert", invert, raising=False)
+    out = oven_module().Output()
+    out.heat(0)
+    assert out.heater.value is out.on
+    out.shutdown()
+    assert out.heater.value is out.off
+    # idempotent
+    out.shutdown()
+    assert out.heater.value is out.off
+
+
+def test_output_shutdown_is_final(monkeypatch):
+    """the control thread may still be inside heat() when shutdown() runs
+    and loop straight back to heat(); that must not switch the pin on."""
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+    out.shutdown()
+    out.heat(0)
+    assert out.heater.value is out.off
+    out.cool(0)
+    assert out.heater.value is out.off
+
+
+def test_output_shutdown_never_raises(monkeypatch):
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+
+    class BrokenPin:
+        @property
+        def value(self):
+            return None
+
+        @value.setter
+        def value(self, v):
+            raise OSError("pin already released")
+
+    out.heater = BrokenPin()
+    out.shutdown()  # must not raise
+    out.shutdown()
+
+
+def test_output_shutdown_from_another_thread(monkeypatch):
+    import threading
+
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+    out.heat(0)
+    t = threading.Thread(target=out.shutdown)
+    t.start()
+    t.join()
+    assert out.heater.value is out.off
+
+
+def test_real_oven_shutdown_turns_heater_off(monkeypatch):
+    _patch_hardware_deps(monkeypatch)
+
+    class FakeSensor:
+        def start(self):
+            pass
+
+        def temperature(self):
+            return 100.0
+
+    monkeypatch.setattr(oven_module(), "Max31855", lambda: FakeSensor())
+    monkeypatch.setitem(sys.modules, "board", types.SimpleNamespace(board_id="TEST_BOARD"))
+    monkeypatch.setattr(oven_module().Oven, "start", lambda self: None)
+
+    oven = oven_module().RealOven()
+    oven.output.heat(0)
+    assert oven.output.heater.value is True
+    oven.shutdown()
+    assert oven.output.heater.value is False
+    oven.shutdown()  # safe to call twice
+    assert oven.output.heater.value is False
+
+
+def test_simulated_oven_shutdown_is_a_noop():
+    assert make_sim().shutdown() is None
 
 
 def test_temp_sensor_real_init_and_run(monkeypatch):
@@ -2072,3 +2350,132 @@ def test_temp_sensor_real_hardware_spi(monkeypatch):
     monkeypatch.setitem(sys.modules, "board", types.SimpleNamespace(SPI=lambda: "hw-spi"))
     sensor = oven_module().TempSensorReal()
     assert sensor.spi == "hw-spi"
+
+
+########################################################################
+# stop races and the run guard
+########################################################################
+
+
+def _slow_fsync_on(monkeypatch, thread_name, delay=0.4):
+    """make the state file write slow, but only on the named thread (an
+    SD card that stalls one writer while the other goes straight through)"""
+    import threading
+
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        if threading.current_thread().name == thread_name:
+            threading.Event().wait(delay)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+
+
+def _running_oven(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "automatic_restarts", True)
+    monkeypatch.setattr(config, "thermocouple_offset", 0)
+    monkeypatch.setattr(config, "automatic_restart_state_file", str(tmp_path / "state.json"))
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    return oven
+
+
+def test_stop_during_slow_save_is_not_undone(tmp_path, monkeypatch):
+    # the oven thread starts its per-tick save while RUNNING and stalls in
+    # fsync; STOP lands meanwhile. the stalled save must not land last
+    # carrying RUNNING (the next idle tick would resume the stopped
+    # firing), and the two writers must not share a tmp file.
+    import threading
+
+    oven = _running_oven(tmp_path, monkeypatch)
+    _slow_fsync_on(monkeypatch, "slow-saver")
+    errors = []
+
+    def tick_save():
+        try:
+            oven.save_automatic_restart_state()
+        except Exception as e:
+            errors.append(e)
+
+    saver = threading.Thread(target=tick_save, name="slow-saver")
+    saver.start()
+    time.sleep(0.1)  # the saver has taken its snapshot and is stalled
+    oven.abort_run()
+    saver.join()
+
+    assert errors == []
+    with open(tmp_path / "state.json") as f:
+        assert json.load(f)["state"] == "IDLE"
+    assert not os.path.exists(tmp_path / "state.json.tmp")
+
+
+def test_idle_tick_does_not_resume_a_firing_being_stopped(tmp_path, monkeypatch):
+    # abort_run resets to IDLE and then saves. if that save stalls, the
+    # file on disk still says RUNNING and is fresh, so an idle tick in
+    # that window used to resume the firing the user just stopped.
+    import threading
+
+    oven = _running_oven(tmp_path, monkeypatch)
+    oven.save_state()  # the RUNNING file an earlier tick left behind
+    _slow_fsync_on(monkeypatch, "stopper")
+    monkeypatch.setattr(oven_module().time, "sleep", lambda secs: None)
+
+    stopper = threading.Thread(target=oven.abort_run, name="stopper")
+    stopper.start()
+    time.sleep(0.1)  # reset() has run, the IDLE save is stalled
+    assert oven.state == "IDLE"
+    oven._run_once()
+    stopper.join()
+
+    assert oven.state == "IDLE"
+    with open(tmp_path / "state.json") as f:
+        assert json.load(f)["state"] == "IDLE"
+
+
+def test_abort_run_ends_the_run_even_if_the_state_save_fails(tmp_path, monkeypatch, caplog):
+    # a full or read-only disk made save_automatic_restart_state raise
+    # out of abort_run, skipping end_of_run: no run_aborted alert, and
+    # the stale RUNNING file was resumed by the next idle tick.
+    oven = _running_oven(tmp_path, monkeypatch)
+    oven.save_state()  # fresh RUNNING file on disk
+    emitted = []
+    oven.alert_manager = types.SimpleNamespace(
+        emit=lambda alert_id, context=None: emitted.append(alert_id)
+    )
+
+    def disk_full():
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(oven, "save_state", disk_full)
+    monkeypatch.setattr(oven_module().time, "sleep", lambda secs: None)
+
+    with caplog.at_level("ERROR"):
+        oven.abort_run(reason="emergency")  # must not raise
+
+    assert oven.state == "IDLE"
+    assert emitted == ["run_aborted"]
+    assert "No space left on device" in caplog.text
+    # the file on disk is stale (still RUNNING and fresh): do not resume it
+    assert oven.should_i_automatic_restart() is False
+    oven._run_once()
+    assert oven.state == "IDLE"
+
+
+def test_run_profile_rejected_unless_idle(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.cost = 1.5
+    seq = oven.run_sequence
+    pid = oven.pid
+    for state in ("RUNNING", "PAUSED", "TUNING"):
+        oven.state = state
+        with pytest.raises(oven_module().OvenBusyError, match="oven state is %s" % state):
+            oven.run_profile(get_profile(), startat=0, allow_seek=False)
+        # nothing of the firing in progress was touched
+        assert oven.state == state
+        assert oven.run_sequence == seq
+        assert oven.cost == 1.5
+        assert oven.pid is pid
