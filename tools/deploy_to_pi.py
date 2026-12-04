@@ -385,11 +385,12 @@ def main(argv=None):
         args.remote_dir,
         START_SCRIPT,
     )
-    if args.no_restart or not (plan["changed"] or plan["new"]):
-        print(
-            "not restarting (%s). The running controller still has its old code."
-            % ("--no-restart" if args.no_restart else "nothing changed")
-        )
+    if not (plan["changed"] or plan["new"]):
+        print("nothing changed, so no restart is needed (DEPLOYED_COMMIT now records this commit).")
+        print("rollback: " + rollback)
+        return 0
+    if args.no_restart:
+        print("not restarting (--no-restart). The running controller still has its old code.")
         print("rollback: " + rollback)
         return 0
     if status == "down":

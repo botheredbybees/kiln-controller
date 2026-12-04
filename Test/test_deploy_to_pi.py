@@ -150,3 +150,26 @@ def test_apply_writes_a_backup_and_the_marker_when_idle(monkeypatch):
     assert any("--backup" in extra for extra in calls["rsync"])
     assert any("cat >" in c and "DEPLOYED_COMMIT" in c for c in calls["ssh"])
     assert not any("kiln-stop" in c for c in calls["ssh"])  # --no-restart is honoured
+
+
+def test_a_deploy_that_changes_nothing_does_not_claim_the_controller_is_stale(monkeypatch, capsys):
+    _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"))
+    assert deploy.main(["HEAD", "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert "no restart is needed" in out
+    assert "old code" not in out
+
+
+def test_no_restart_flag_says_the_controller_still_has_its_old_code(monkeypatch, capsys):
+    calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"))
+    # pretend rsync found a changed file, so there is something to restart for
+    real = deploy.rsync
+
+    def changed(paths, srcdir, target, remote_dir, extra):
+        calls["rsync"].append(list(extra))
+        return _Done(">fc.t...... lib/oven.py\n")
+
+    monkeypatch.setattr(deploy, "rsync", changed)
+    assert deploy.main(["HEAD", "--apply", "--no-restart"]) == 0
+    assert "old code" in capsys.readouterr().out
+    assert real is not changed
