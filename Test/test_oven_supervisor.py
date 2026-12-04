@@ -35,6 +35,9 @@ class FakeTempSensor:
     def temperature(self):
         return self.temp
 
+    def seconds_since_good_read(self):
+        return 0  # a fresh reading, as upstream's fakes report
+
 
 class FakeBoard:
     def __init__(self, temp):
@@ -246,6 +249,7 @@ def test_supervisor_builds_one_per_run_and_resets_with_the_run(clock):
     tick(oven, clock)
     assert oven._supervisor is first  # one per run
     first.since["marker"] = 1.0  # state a run would leave in its windows
+    oven.state = "IDLE"  # the first run ended; a run may only start from IDLE
     oven.run_profile(profile_c(), allow_seek=False)
     assert oven._supervisor is None  # a new run starts without one
     tick(oven, clock)
@@ -260,6 +264,7 @@ def test_supervisor_failed_flag_is_per_run(monkeypatch, caplog, clock):
     monkeypatch.setattr(oven_module.Supervisor, "evaluate", lambda self, s: 1 / 0)
     with caplog.at_level(logging.ERROR, logger="lib.oven"):
         tick(oven, clock)
+        oven.state = "IDLE"  # the first run ended; a run may only start from IDLE
         oven.run_profile(profile_c(), allow_seek=False)
         tick(oven, clock)
     assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 2
