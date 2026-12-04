@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Deploy one commit of this repo to the kiln's Raspberry Pi.
+
+The Pi has no git, so what it runs is whatever was last copied there. This
+tool copies an exact commit (git archive, never the working tree), and
+records which one in DEPLOYED_COMMIT on the Pi.
+
+    uv run python tools/deploy_to_pi.py <commit>            # dry run: show the plan
+    uv run python tools/deploy_to_pi.py <commit> --apply    # deploy and restart
+
+Rules it keeps, because the controller switches a mains heater:
+  * It changes nothing without --apply.
+  * It refuses to apply unless the controller reports IDLE with the heat
+    off, and checks again just before the restart. A controller that is not
+    running at all is fine; it is then left stopped.
+  * It never touches config.py, db/, storage/, state.json, venv/ or .env.
+  * It never deletes files on the Pi (it lists the ones the commit lacks).
+  * Whatever it replaces is saved on the Pi first, and the Python files are
+    compiled there before any restart; a failed compile restores the backup.
+  * It does not update the Pi's venv. It warns when the dependency files
+    differ, and when the commit's config.py has settings the Pi's lacks.
+"""
+
+import argparse
+import ast
+import datetime
+import difflib
+import hashlib
+import io
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+DEFAULT_HOST = "kiln-rpi.local"
+DEFAULT_USER = "pi"
+DEFAULT_REMOTE_DIR = "/home/pi/kiln-controller"
+DEFAULT_PORT = 8081
+START_SCRIPT = "/home/pi/kiln-start.sh"
+STOP_SCRIPT = "/home/pi/kiln-stop.sh"
+BACKUP_ROOT = "/home/pi/deploy-backups"
+
+# what a deploy copies. config.py, db/, storage/, state.json, venv/ and .env
+# are deliberately absent: they belong to this particular kiln.
+INCLUDE = [
+    "kiln-controller.py",
+    "kiln-logger.py",
+    "kiln-tuner.py",
+    "lib",
+    "public",
+    "pyproject.toml",
+    "uv.lock",
+]
+MANIFESTS = ["pyproject.toml", "uv.lock"]
+EXCLUDES = ["__pycache__", "*.pyc", "*.bak*"]
+
+
+# ---------------------------------------------------------------------------
+# decisions (pure, unit tested)
+# ---------------------------------------------------------------------------
+
+
+def config_setting_names(text):
+    """names assigned at the top level of a config.py."""
+    names = set()
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def diff_settings(commit_text, pi_text):
+    """(settings the commit's config.py has and the Pi's lacks, the reverse)."""
+    commit, pi = config_setting_names(commit_text), config_setting_names(pi_text)
+    return sorted(commit - pi), sorted(pi - commit)
+
+
+_ITEM = re.compile(r"^(?P<code>[<>ch.][fdLDS][.+?a-zA-Z]{9}) (?P<path>.+)$")
+_DELETING = re.compile(r"^\*deleting\s+(?P<path>.+)$")
+
+
+def parse_rsync_plan(output):
+    """sort `rsync -n --itemize-changes --delete` output into files that
+    would change, files that would be new, and files only the Pi has."""
+    changed, new, extra = [], [], []
+    for line in output.splitlines():
+        gone = _DELETING.match(line)
+        if gone:
+            extra.append(gone.group("path"))
+            continue
+        item = _ITEM.match(line)
+        if not item:
+            continue
+        code, path = item.group("code"), item.group("path")
+        if code[1] != "f":
+            continue  # directories and links are not reported
+        attrs = code[2:]
+        if set(attrs) == {"+"}:
+            new.append(path)
+        elif code[0] in "<>c" or attrs.strip(".") != "":
+            changed.append(path)
+    return {"changed": sorted(changed), "new": sorted(new), "extra": sorted(extra)}
+
+
+def classify_oven(msg):
+    """("idle" | "busy", why) from one /status state message. Only a
+    clear IDLE with the heat off counts as idle; anything else is busy."""
+    if not isinstance(msg, dict):
+        return "busy", "no oven state was reported"
+    state = msg.get("state")
+    if state != "IDLE":
+        return "busy", "the oven state is %s" % state
+    heat = msg.get("heat")
+    if isinstance(heat, bool) or not isinstance(heat, (int, float)):
+        return "busy", "no heat figure was reported"
+    if heat != 0:
+        return "busy", "the heat is %s while the oven reports IDLE" % heat
+    return "idle", "the oven is IDLE with the heat off"
+
+
+def deployed_commit_text(commit, subject, when):
+    return "%s\n%s\ndeployed %s\n" % (commit, subject, when)
+
+
+def dependencies_changed(commit_sums, pi_sums):
+    """manifests whose checksum differs from the Pi's (or are missing there)."""
+    return [
+        name for name in MANIFESTS if name in commit_sums and pi_sums.get(name) != commit_sums[name]
+    ]
+
+
+# ---------------------------------------------------------------------------
+# talking to git, the Pi and the controller
+# ---------------------------------------------------------------------------
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def git(*args):
+    r = run(["git", "-C", str(REPO), *args])
+    if r.returncode != 0:
+        raise SystemExit("git %s failed: %s" % (" ".join(args), r.stderr.strip()))
+    return r.stdout
+
+
+def ssh(target, command, input=None):
+    return run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, command], input=input
+    )
+
+
+def oven_status(host, port):
+    """("idle" | "busy" | "down", why), read from the controller's /status feed."""
+    try:
+        import websocket  # websocket-client, a dependency of this project
+
+        ws = websocket.create_connection("ws://%s:%d/status" % (host, port), timeout=10)
+    except Exception as e:
+        return "down", "the controller is not reachable on port %d (%s)" % (port, e)
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            msg = __import__("json").loads(ws.recv())
+            if msg.get("type") != "backlog" and "state" in msg:
+                return classify_oven(msg)
+        return "busy", "no oven state arrived within 20 s"
+    except Exception as e:
+        return "busy", "could not read the oven state (%s)" % e
+    finally:
+        ws.close()
+
+
+def export_commit(commit, dest):
+    """extract INCLUDE paths of a commit into dest; returns the ones present."""
+    present = [p for p in git("ls-tree", "--name-only", commit).split() if p in INCLUDE]
+    data = subprocess.run(
+        ["git", "-C", str(REPO), "archive", "--format=tar", commit, *present],
+        capture_output=True,
+        check=True,
+    ).stdout
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        try:
+            tar.extractall(dest, filter="data")
+        except TypeError:  # python without extraction filters
+            tar.extractall(dest)
+    return present
+
+
+def rsync(paths, srcdir, target, remote_dir, extra):
+    cmd = [
+        "rsync",
+        "-e",
+        "ssh -o BatchMode=yes -o ConnectTimeout=10",
+        "-rlpcR",
+        "--itemize-changes",
+    ]
+    cmd += ["--exclude=%s" % e for e in EXCLUDES] + extra
+    cmd += list(paths) + ["%s:%s/" % (target, remote_dir)]
+    return run(cmd, cwd=srcdir)
+
+
+def remote_file_lines(target, remote_dir, names):
+    """{name: lines} for files on the Pi (one ssh call, via tar)."""
+    if not names:
+        return {}
+    r = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            target,
+            "cd %s && tar cf - %s" % (shlex.quote(remote_dir), " ".join(map(shlex.quote, names))),
+        ],
+        capture_output=True,
+    )
+    out = {}
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as tar:
+        for member in tar.getmembers():
+            f = tar.extractfile(member)
+            if f is not None:
+                out[member.name] = f.read().decode("utf-8", "replace").splitlines()
+    return out
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# the deploy
+# ---------------------------------------------------------------------------
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Deploy one commit to the kiln's Pi (dry run unless --apply)."
+    )
+    ap.add_argument("commit", help="the commit, branch or tag to deploy (required, never implied)")
+    ap.add_argument(
+        "--apply", action="store_true", help="actually deploy; without it nothing changes"
+    )
+    ap.add_argument(
+        "--no-restart",
+        action="store_true",
+        help="install the files but leave the running controller alone",
+    )
+    ap.add_argument("--host", default=DEFAULT_HOST)
+    ap.add_argument("--user", default=DEFAULT_USER)
+    ap.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = ap.parse_args(argv)
+
+    commit = git("rev-parse", "--verify", args.commit + "^{commit}").strip()
+    subject = git("log", "-1", "--format=%s", commit).strip()
+    target = "%s@%s" % (args.user, args.host)
+    print("commit  %s  %s" % (commit[:12], subject))
+
+    if ssh(target, "true").returncode != 0:
+        print("cannot ssh to %s (key login required); nothing done" % target)
+        return 2
+    old = ssh(target, "head -1 %s/DEPLOYED_COMMIT" % shlex.quote(args.remote_dir))
+    print(
+        "the Pi runs  %s"
+        % (
+            old.stdout.strip()[:12]
+            if old.returncode == 0 and old.stdout.strip()
+            else "unknown (no DEPLOYED_COMMIT yet)"
+        )
+    )
+
+    status, why = oven_status(args.host, args.port)
+    print("oven    %s: %s" % (status.upper(), why))
+
+    with tempfile.TemporaryDirectory(prefix="kiln-deploy-") as tmp:
+        present = export_commit(commit, tmp)
+        plan_run = rsync(present, tmp, target, args.remote_dir, ["-n", "--delete"])
+        if plan_run.returncode != 0:
+            print("rsync dry run failed:\n%s" % plan_run.stderr.strip())
+            return 2
+        plan = parse_rsync_plan(plan_run.stdout)
+
+        print("\nfiles that would change (%d):" % len(plan["changed"]))
+        pi_lines = remote_file_lines(target, args.remote_dir, plan["changed"])
+        for name in plan["changed"]:
+            new_lines = (Path(tmp) / name).read_text(errors="replace").splitlines()
+            d = list(difflib.unified_diff(pi_lines.get(name, []), new_lines, lineterm="", n=0))
+            add = sum(1 for x in d if x.startswith("+") and not x.startswith("+++"))
+            rem = sum(1 for x in d if x.startswith("-") and not x.startswith("---"))
+            print("  %-34s +%d -%d  (relative to the Pi's file)" % (name, add, rem))
+        print("new files (%d):" % len(plan["new"]), ", ".join(plan["new"]) or "none")
+        print(
+            "on the Pi only, left alone (%d):" % len(plan["extra"]),
+            ", ".join(plan["extra"]) or "none",
+        )
+
+        pi_config = ssh(target, "cat %s/config.py" % shlex.quote(args.remote_dir)).stdout
+        commit_config = git("show", "%s:config.py" % commit)
+        missing, only = diff_settings(commit_config, pi_config) if pi_config else ([], [])
+        if missing:
+            print(
+                "\nsettings in this commit's config.py that the Pi's config.py lacks (code should fall back to defaults; add them if you want to set them):"
+            )
+            print("  " + ", ".join(missing))
+        if only:
+            print("settings only in the Pi's config.py: " + ", ".join(only))
+
+        sums = ssh(
+            target,
+            "cd %s && sha256sum %s 2>/dev/null"
+            % (shlex.quote(args.remote_dir), " ".join(MANIFESTS)),
+        )
+        pi_sums = {
+            line.split()[1]: line.split()[0]
+            for line in sums.stdout.splitlines()
+            if len(line.split()) == 2
+        }
+        commit_sums = {m: sha256(Path(tmp) / m) for m in MANIFESTS if (Path(tmp) / m).exists()}
+        deps = dependencies_changed(commit_sums, pi_sums)
+        if deps:
+            print(
+                "\nWARNING: %s differ from the Pi's. This tool does not update the Pi's venv; check the dependencies by hand."
+                % ", ".join(deps)
+            )
+
+        if not args.apply:
+            print("\nDry run: nothing was changed. Add --apply to deploy.")
+            return 0
+        if status == "busy":
+            print("\nREFUSED: %s. Stop the firing first; nothing was changed." % why)
+            return 1
+
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = "%s/%s-%s" % (BACKUP_ROOT, stamp, commit[:8])
+        q_backup, q_dir = shlex.quote(backup), shlex.quote(args.remote_dir)
+        ssh(
+            target,
+            "mkdir -p %s && cp -p %s/DEPLOYED_COMMIT %s/ 2>/dev/null; true"
+            % (q_backup, q_dir, q_backup),
+        )
+        applied = rsync(
+            present, tmp, target, args.remote_dir, ["--backup", "--backup-dir=%s" % backup]
+        )
+        if applied.returncode != 0:
+            print("rsync failed:\n%s\nrestoring %s" % (applied.stderr.strip(), backup))
+            ssh(target, "rsync -a %s/ %s/" % (q_backup, q_dir))
+            return 1
+        print("\ninstalled; replaced files saved in %s on the Pi" % backup)
+
+        check = (
+            "import glob\n"
+            "for f in ['kiln-controller.py', 'kiln-logger.py', 'kiln-tuner.py'] + glob.glob('lib/*.py'):\n"
+            "    compile(open(f).read(), f, 'exec')\n"
+            "print('compiled ok')\n"
+        )
+        compiled = ssh(target, "cd %s && python3 -" % q_dir, input=check)
+        if compiled.returncode != 0:
+            print(
+                "COMPILE FAILED on the Pi, restoring the backup:\n%s"
+                % compiled.stderr.strip()[-600:]
+            )
+            ssh(target, "rsync -a %s/ %s/" % (q_backup, q_dir))
+            return 1
+        print("compile check on the Pi: ok")
+
+        when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ssh(
+            target,
+            "cat > %s/DEPLOYED_COMMIT" % q_dir,
+            input=deployed_commit_text(commit, subject, when),
+        )
+
+    rollback = "ssh %s 'rsync -a %s/ %s/'  (then restart with %s)" % (
+        target,
+        backup,
+        args.remote_dir,
+        START_SCRIPT,
+    )
+    if args.no_restart or not (plan["changed"] or plan["new"]):
+        print(
+            "not restarting (%s). The running controller still has its old code."
+            % ("--no-restart" if args.no_restart else "nothing changed")
+        )
+        print("rollback: " + rollback)
+        return 0
+    if status == "down":
+        print(
+            "the controller was not running, so it was not started; start it with %s" % START_SCRIPT
+        )
+        print("rollback: " + rollback)
+        return 0
+
+    status, why = oven_status(args.host, args.port)
+    if status != "idle":
+        print(
+            "NOT RESTARTED: %s. The files are installed but the running controller still has its old code."
+            % why
+        )
+        print("rollback: " + rollback)
+        return 1
+    stopped = ssh(target, STOP_SCRIPT)
+    print(stopped.stdout.strip() or stopped.stderr.strip())
+    if stopped.returncode != 0:
+        print("the stop script failed; not starting a second controller")
+        return 1
+    started = ssh(target, START_SCRIPT)
+    print(started.stdout.strip() or started.stderr.strip())
+    for _ in range(30):
+        time.sleep(3)
+        status, why = oven_status(args.host, args.port)
+        if status != "down":
+            break
+    print("after restart: %s: %s" % (status.upper(), why))
+    print("rollback: " + rollback)
+    return 0 if status == "idle" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

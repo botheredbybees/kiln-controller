@@ -153,12 +153,36 @@ emergency limits or the PID tuning.
 
 **Now (new card, 2026-11-22):** Raspberry Pi OS Lite (Bookworm, 32-bit, Python 3.11.2) on a SanDisk 64 GB
 card, hostname `kiln-rpi`, page at `http://kiln-rpi.local:8081/` (the address comes from the router's DHCP).
-`/home/pi/kiln-controller` is the fork's `integration/fixes` build (the fix branches merged), with
-`simulate = False`. It is started by hand with `/home/pi/kiln-start.sh` and stopped with
+`/home/pi/kiln-controller` is the fork's `deploy/supervisor` build (the fix branches and the firing
+supervisor merged) plus the CSV export fix (`431e34d` on `main`), with `simulate = False`. That was checked on
+2026-12-05 by a dry run of `tools/deploy_to_pi.py` (see below): with the CSV fix cherry-picked onto
+`deploy/supervisor`, no runtime file differed from the Pi's. It is started by hand with `/home/pi/kiln-start.sh` and stopped with
 `/home/pi/kiln-stop.sh` (pid file and port check). The systemd unit is staged as
 `kiln-controller.service.pending` but **not installed or enabled**. An earlier spare 32 GB card was
 rejected because it showed filesystem corruption within minutes of first boot; the card was built with a
 write-then-read-back check of the image.
+
+### Deploying to the Pi
+
+The Pi has no git, so what it runs is whatever was last copied there. Use `tools/deploy_to_pi.py`, which copies
+one exact commit (never the working tree) and records it in `/home/pi/kiln-controller/DEPLOYED_COMMIT`:
+
+```
+uv run python tools/deploy_to_pi.py <commit>           # dry run: what would change, and by how many lines
+uv run python tools/deploy_to_pi.py <commit> --apply   # deploy, compile on the Pi, restart
+```
+
+It changes nothing without `--apply`, refuses unless the controller reports IDLE with the heat off (and checks
+again before the restart), never touches `config.py`, `db/`, `storage/`, `state.json` or `venv/`, never deletes
+files on the Pi, and saves whatever it replaces in `/home/pi/deploy-backups/<time>-<commit>/` (the rollback
+command is printed). It does not update the Pi's venv: it warns when `pyproject.toml` or `uv.lock` differ, and
+lists settings that the commit's `config.py` has and the Pi's lacks.
+
+**Read the dry run before applying.** Deploy only a commit that contains everything the Pi runs. On 2026-12-05
+`main` did not: it lacks five fix branches the Pi has (`fix/profile-validation`, `fix/remote-profile-escaping`,
+`fix/scheduler-hardening`, `fix/temp-scale-normalisation`, `fix/tuner-safety`), so a dry run of `main` showed
+about 270 lines removed from `kiln-controller.py` alone. The tool cannot tell a regression from an upgrade; the
+"+added -removed" counts are how you spot one.
 
 **The old card (fallback, untouched):** Raspbian 11 (Bullseye), Python 3.9.2, **upstream
 `jbruce12000/kiln-controller` at commit `7c7a1b6` (2022-12-16)**, started by `kiln-controller.service`. Python
