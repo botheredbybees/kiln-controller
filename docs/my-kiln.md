@@ -175,8 +175,12 @@ uv run python tools/deploy_to_pi.py <commit> --apply   # deploy, compile on the 
 It changes nothing without `--apply`, refuses unless the controller reports IDLE with the heat off (and checks
 again before the restart), never touches `config.py`, `db/`, `storage/`, `state.json` or `venv/`, never deletes
 files on the Pi, and saves whatever it replaces in `/home/pi/deploy-backups/<time>-<commit>/` (the rollback
-command is printed). It does not update the Pi's venv: it warns when `pyproject.toml` or `uv.lock` differ, and
-lists settings that the commit's `config.py` has and the Pi's lacks.
+command is printed). It never installs packages. The Pi's venv was built with `pip` from the exact pins in
+`pyproject.toml` (`install.sh`), not from `uv.lock`, so the tool compares those pins with what is installed,
+refuses to apply on a mismatch (`--allow-dependency-mismatch` overrides) and prints the `pip install` command
+to run by hand; a package with no prebuilt wheel would compile for hours on this single-core Pi. It also
+lists settings that the commit's `config.py` has and the Pi's lacks. On 2026-12-05 all 12 pinned packages
+matched, and `uv.lock` differed only by a dev tool (`ruff`) that the Pi does not install.
 
 **Read the dry run before applying.** Deploy only a commit that contains everything the Pi runs. On 2026-12-05
 `main` did not: it lacks five fix branches the Pi has (`fix/profile-validation`, `fix/remote-profile-escaping`,

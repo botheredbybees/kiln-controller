@@ -82,20 +82,60 @@ def test_deployed_commit_text_names_commit_subject_and_time():
     assert "2026-12-05T07:30:00Z" in text
 
 
-def test_dependencies_changed_compares_manifest_checksums():
-    assert (
-        deploy.dependencies_changed(
-            {"pyproject.toml": "1", "uv.lock": "2"}, {"pyproject.toml": "1", "uv.lock": "2"}
-        )
-        == []
+def test_parse_freeze_reads_pip_list_output():
+    text = "bottle==0.13.4\nAdafruit_Blinka==10.2.0\n# a comment\n-e git+https://x#egg=y\n\nrpi_lgpio==0.6\n"
+    assert deploy.parse_freeze(text) == {
+        "bottle": "0.13.4",
+        "adafruit-blinka": "10.2.0",
+        "rpi-lgpio": "0.6",
+    }
+
+
+def test_runtime_pins_reads_exact_pins_only():
+    toml = (
+        "[project]\n"
+        "dependencies = [\n"
+        '  "bottle ==0.13.4",\n'
+        '  "setuptools==84.2.1",\n'
+        '  "Adafruit_Blinka==10.2.0",\n'
+        '  "requests>=2",\n'
+        "]\n"
+        "[dependency-groups]\n"
+        'dev = ["ruff==0.17.6"]\n'
     )
-    assert deploy.dependencies_changed(
-        {"pyproject.toml": "1", "uv.lock": "2"}, {"pyproject.toml": "1", "uv.lock": "9"}
-    ) == ["uv.lock"]
-    # a manifest missing on the Pi counts as changed
-    assert deploy.dependencies_changed(
-        {"pyproject.toml": "1", "uv.lock": "2"}, {"pyproject.toml": "1"}
-    ) == ["uv.lock"]
+    # dev tools are not installed on the Pi, and a range is not a pin
+    assert deploy.runtime_pins(toml) == {
+        "bottle": "0.13.4",
+        "setuptools": "84.2.1",
+        "adafruit-blinka": "10.2.0",
+    }
+
+
+def test_pin_mismatches_reports_wrong_and_missing_packages():
+    pins = {"bottle": "0.13.4", "gevent": "26.9.0", "paho-mqtt": "2.2.0"}
+    installed = {"bottle": "0.13.4", "gevent": "25.1.0", "requests": "2.34.2"}
+    assert deploy.pin_mismatches(pins, installed) == [
+        ("gevent", "26.9.0", "25.1.0"),
+        ("paho-mqtt", "2.2.0", None),
+    ]
+    assert (
+        deploy.pin_mismatches(pins, {**installed, "gevent": "26.9.0", "paho-mqtt": "2.2.0"}) == []
+    )
+
+
+def test_pip_install_command_names_each_wanted_version():
+    cmd = deploy.pip_install_command(
+        [("gevent", "26.9.0", "25.1.0"), ("paho-mqtt", "2.2.0", None)], "/home/pi/kiln-controller"
+    )
+    assert (
+        cmd
+        == "cd /home/pi/kiln-controller && venv/bin/pip install --no-input gevent==26.9.0 paho-mqtt==2.2.0"
+    )
+
+
+def test_uv_lock_is_not_deployed_because_the_pi_installs_from_pyproject_pins():
+    assert "uv.lock" not in deploy.INCLUDE
+    assert "pyproject.toml" in deploy.INCLUDE
 
 
 def test_preserved_paths_are_never_in_the_deploy_set():
@@ -108,7 +148,12 @@ class _Done:
         self.stdout, self.stderr, self.returncode = stdout, "", returncode
 
 
-def _stub_pi(monkeypatch, oven):
+def matching_pins():
+    """the runtime pins of HEAD, as an installed-versions dict"""
+    return deploy.runtime_pins(deploy.git("show", "HEAD:pyproject.toml"))
+
+
+def _stub_pi(monkeypatch, oven, installed=None):
     """replace ssh, rsync, the oven check and the remote file read; return
     the list of rsync argument lists, so a test can see what was attempted."""
     calls = {"rsync": [], "ssh": []}
@@ -125,6 +170,11 @@ def _stub_pi(monkeypatch, oven):
     monkeypatch.setattr(deploy, "rsync", fake_rsync)
     monkeypatch.setattr(deploy, "oven_status", lambda host, port: oven)
     monkeypatch.setattr(deploy, "remote_file_lines", lambda *a, **k: {})
+    monkeypatch.setattr(
+        deploy,
+        "installed_packages",
+        lambda *a, **k: installed if installed is not None else matching_pins(),
+    )
     return calls
 
 
@@ -173,3 +223,39 @@ def test_no_restart_flag_says_the_controller_still_has_its_old_code(monkeypatch,
     assert deploy.main(["HEAD", "--apply", "--no-restart"]) == 0
     assert "old code" in capsys.readouterr().out
     assert real is not changed
+
+
+def test_apply_is_refused_when_the_pis_packages_do_not_match_the_pins(monkeypatch, capsys):
+    pins = matching_pins()
+    wrong = dict(pins)
+    name = sorted(pins)[0]
+    wrong[name] = "0.0.1"
+    calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"), installed=wrong)
+    assert deploy.main(["HEAD", "--apply"]) == 1
+    out = capsys.readouterr().out
+    assert name in out and "pip install" in out
+    assert all("-n" in extra for extra in calls["rsync"])  # nothing was installed on the Pi
+
+
+def test_a_dependency_mismatch_only_warns_on_a_dry_run(monkeypatch, capsys):
+    pins = matching_pins()
+    wrong = dict(pins)
+    wrong[sorted(pins)[0]] = "0.0.1"
+    _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"), installed=wrong)
+    assert deploy.main(["HEAD"]) == 0
+    assert "pip install" in capsys.readouterr().out
+
+
+def test_matching_packages_are_reported_as_matching(monkeypatch, capsys):
+    _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"))
+    assert deploy.main(["HEAD"]) == 0
+    assert "match the Pi's venv" in capsys.readouterr().out
+
+
+def test_the_mismatch_check_can_be_overridden_on_purpose(monkeypatch):
+    pins = matching_pins()
+    wrong = dict(pins)
+    wrong[sorted(pins)[0]] = "0.0.1"
+    calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"), installed=wrong)
+    assert deploy.main(["HEAD", "--apply", "--no-restart", "--allow-dependency-mismatch"]) == 0
+    assert any("--backup" in extra for extra in calls["rsync"])

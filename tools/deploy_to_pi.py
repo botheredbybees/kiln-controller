@@ -17,15 +17,16 @@ Rules it keeps, because the controller switches a mains heater:
   * It never deletes files on the Pi (it lists the ones the commit lacks).
   * Whatever it replaces is saved on the Pi first, and the Python files are
     compiled there before any restart; a failed compile restores the backup.
-  * It does not update the Pi's venv. It warns when the dependency files
-    differ, and when the commit's config.py has settings the Pi's lacks.
+  * It never installs packages. It compares the commit's pinned runtime
+    packages (pyproject.toml) with what is installed in the Pi's venv, refuses
+    to apply on a mismatch and prints the pip command to run by hand. It also
+    lists settings the commit's config.py has and the Pi's lacks.
 """
 
 import argparse
 import ast
 import datetime
 import difflib
-import hashlib
 import io
 import re
 import shlex
@@ -34,6 +35,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -55,9 +57,7 @@ INCLUDE = [
     "lib",
     "public",
     "pyproject.toml",
-    "uv.lock",
 ]
-MANIFESTS = ["pyproject.toml", "uv.lock"]
 EXCLUDES = ["__pycache__", "*.pyc", "*.bak*"]
 
 
@@ -130,11 +130,49 @@ def deployed_commit_text(commit, subject, when):
     return "%s\n%s\ndeployed %s\n" % (commit, subject, when)
 
 
-def dependencies_changed(commit_sums, pi_sums):
-    """manifests whose checksum differs from the Pi's (or are missing there)."""
-    return [
-        name for name in MANIFESTS if name in commit_sums and pi_sums.get(name) != commit_sums[name]
-    ]
+def _norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def parse_freeze(text):
+    """{normalised name: version} from `pip list --format=freeze` output."""
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "-")) or "==" not in line:
+            continue
+        name, _, version = line.partition("==")
+        out[_norm(name)] = version.strip()
+    return out
+
+
+_PIN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9.+!_-]+)\s*$")
+
+
+def runtime_pins(pyproject_text):
+    """{normalised name: version} for the exact (==) pins under
+    [project].dependencies. Dev tools and version ranges are not what the
+    Pi installs, so they are left out."""
+    deps = tomllib.loads(pyproject_text).get("project", {}).get("dependencies", [])
+    pins = {}
+    for requirement in deps:
+        m = _PIN.match(requirement)
+        if m:
+            pins[_norm(m.group(1))] = m.group(2)
+    return pins
+
+
+def pin_mismatches(pins, installed):
+    """[(name, wanted, installed or None)] for pins the Pi's venv does not meet."""
+    return [(n, v, installed.get(n)) for n, v in sorted(pins.items()) if installed.get(n) != v]
+
+
+def pip_install_command(mismatches, remote_dir):
+    """the command to run on the Pi by hand. It is never run by this tool: on
+    a single-core ARMv6 Pi a package with no prebuilt wheel would compile for
+    hours."""
+    wanted = " ".join("%s==%s" % (n, v) for n, v, _ in mismatches)
+    return "cd %s && venv/bin/pip install --no-input %s" % (shlex.quote(remote_dir), wanted)
 
 
 # ---------------------------------------------------------------------------
@@ -232,8 +270,12 @@ def remote_file_lines(target, remote_dir, names):
     return out
 
 
-def sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def installed_packages(target, remote_dir):
+    """{name: version} installed in the Pi's venv, or None if it cannot be read."""
+    r = ssh(target, "cd %s && venv/bin/pip list --format=freeze" % shlex.quote(remote_dir))
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return parse_freeze(r.stdout)
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +295,11 @@ def main(argv=None):
         "--no-restart",
         action="store_true",
         help="install the files but leave the running controller alone",
+    )
+    ap.add_argument(
+        "--allow-dependency-mismatch",
+        action="store_true",
+        help="apply even though the Pi's venv does not match the commit's pinned packages",
     )
     ap.add_argument("--host", default=DEFAULT_HOST)
     ap.add_argument("--user", default=DEFAULT_USER)
@@ -314,29 +361,37 @@ def main(argv=None):
         if only:
             print("settings only in the Pi's config.py: " + ", ".join(only))
 
-        sums = ssh(
-            target,
-            "cd %s && sha256sum %s 2>/dev/null"
-            % (shlex.quote(args.remote_dir), " ".join(MANIFESTS)),
-        )
-        pi_sums = {
-            line.split()[1]: line.split()[0]
-            for line in sums.stdout.splitlines()
-            if len(line.split()) == 2
-        }
-        commit_sums = {m: sha256(Path(tmp) / m) for m in MANIFESTS if (Path(tmp) / m).exists()}
-        deps = dependencies_changed(commit_sums, pi_sums)
-        if deps:
-            print(
-                "\nWARNING: %s differ from the Pi's. This tool does not update the Pi's venv; check the dependencies by hand."
-                % ", ".join(deps)
-            )
+        pins = runtime_pins(git("show", "%s:pyproject.toml" % commit))
+        have = installed_packages(target, args.remote_dir)
+        mismatches = None
+        if have is None:
+            print("\nWARNING: could not read the packages installed in the Pi's venv.")
+        else:
+            mismatches = pin_mismatches(pins, have)
+            if mismatches:
+                print("\nWARNING: the Pi's venv does not meet this commit's pinned packages:")
+                for name, wanted, got in mismatches:
+                    print("  %-34s wants %-10s the Pi has %s" % (name, wanted, got or "nothing"))
+                print("This tool never installs packages. To fix it by hand on the Pi:")
+                print("  ssh %s '%s'" % (target, pip_install_command(mismatches, args.remote_dir)))
+            else:
+                print(
+                    "\ndependencies: all %d pinned runtime packages match the Pi's venv."
+                    % len(pins)
+                )
 
         if not args.apply:
             print("\nDry run: nothing was changed. Add --apply to deploy.")
             return 0
         if status == "busy":
             print("\nREFUSED: %s. Stop the firing first; nothing was changed." % why)
+            return 1
+        if (mismatches or have is None) and not args.allow_dependency_mismatch:
+            print(
+                "\nREFUSED: the Pi's packages do not match (or could not be read), and new code "
+                "against old packages can stop the controller starting. Fix the venv first, or "
+                "pass --allow-dependency-mismatch. Nothing was changed."
+            )
             return 1
 
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
