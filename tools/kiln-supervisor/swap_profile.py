@@ -5,6 +5,7 @@ The controller only starts a profile from IDLE, so this sends Stop, waits for ID
 integral term is reset, so the kiln dips a few degrees before it recovers. Use it only with someone at the kiln.
 Run profile_monitor.py in --attach mode (or keep an existing monitor running) so something supervises the run.
 """
+
 import json, os, sys, time, urllib.request
 import websocket
 
@@ -12,7 +13,11 @@ HOST = os.environ.get("KILN_HOST", "192.168.1.125:8081")
 
 
 def api(cmd, **kw):
-    req = urllib.request.Request("http://%s/api" % HOST, data=json.dumps(dict(cmd=cmd, **kw)).encode(), headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(
+        "http://%s/api" % HOST,
+        data=json.dumps(dict(cmd=cmd, **kw)).encode(),
+        headers={"Content-Type": "application/json"},
+    )
     return json.load(urllib.request.urlopen(req, timeout=10))
 
 
@@ -29,29 +34,50 @@ def status(tries=12):
 
 def main():
     if len(sys.argv) != 2:
-        print(__doc__); return 2
+        print(__doc__)
+        return 2
     name = sys.argv[1]
     m = status()
-    print("before: %s temp=%.1f target=%.1f heat=%s" % (m["state"], m["temperature"], m.get("target") or 0, m.get("heat")), flush=True)
+    print(
+        "before: %s temp=%.1f target=%.1f heat=%s"
+        % (m["state"], m["temperature"], m.get("target") or 0, m.get("heat")),
+        flush=True,
+    )
     if m["state"] != "RUNNING":
-        print("not running: use start_profile.py instead"); return 2
+        print("not running: use start_profile.py instead")
+        return 2
     print("stop:", api("stop"), flush=True)
     for i in range(20):
         time.sleep(1)
         m = status()
         if m["state"] == "IDLE":
             break
-    print("after stop: %s temp=%.1f heat=%s" % (m["state"], m["temperature"], m.get("heat")), flush=True)
+    print(
+        "after stop: %s temp=%.1f heat=%s" % (m["state"], m["temperature"], m.get("heat")),
+        flush=True,
+    )
     if m["state"] != "IDLE":
-        print("the controller did not go IDLE: NOT starting"); return 1
+        print("the controller did not go IDLE: NOT starting")
+        return 1
     for _ in range(3):
-        r = api("run", profile=name); print("run:", r, flush=True)
+        r = api("run", profile=name)
+        print("run:", r, flush=True)
         if r.get("success"):
             break
         time.sleep(2)
     time.sleep(4)
     m = status()
-    print("now: %s temp=%.1f target=%.1f heat=%s runtime=%s total=%s" % (m["state"], m["temperature"], m.get("target") or 0, m.get("heat"), m.get("runtime"), m.get("totaltime")))
+    print(
+        "now: %s temp=%.1f target=%.1f heat=%s runtime=%s total=%s"
+        % (
+            m["state"],
+            m["temperature"],
+            m.get("target") or 0,
+            m.get("heat"),
+            m.get("runtime"),
+            m.get("totaltime"),
+        )
+    )
     return 0 if m["state"] == "RUNNING" else 1
 
 

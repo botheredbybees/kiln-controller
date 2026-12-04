@@ -58,7 +58,7 @@ max31855 = 1
 max31856 = 0
 temp_scale = "c"
 listening_port = 8081
-kwh_rate = 0.17          # from the Pi's old live config (the 2019 example said 0.28)
+kwh_rate = 0.17  # from the Pi's old live config (the 2019 example said 0.28)
 kw_elements = 2.00
 # 50 Hz mains. Only the MAX31856 code path reads this, so it does nothing with a MAX31855.
 ac_freq_50hz = True
@@ -67,7 +67,7 @@ spi_miso = board.D17
 spi_cs = board.D27
 temperature_average_samples = 40
 automatic_restarts = False
-sim_t_env = 18          # only used when simulating
+sim_t_env = 18  # only used when simulating
 ```
 
 ### Temperature limits: convert them, do not just flip `temp_scale`
