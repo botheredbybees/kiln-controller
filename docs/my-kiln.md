@@ -154,9 +154,9 @@ emergency limits or the PID tuning.
 **Now (new card, 2026-11-22):** Raspberry Pi OS Lite (Bookworm, 32-bit, Python 3.11.2) on a SanDisk 64 GB
 card, hostname `kiln-rpi`, page at `http://kiln-rpi.local:8081/` (the address comes from the router's DHCP).
 `/home/pi/kiln-controller` is the fork's `deploy/supervisor` build (the fix branches and the firing
-supervisor merged) plus the CSV export fix (`431e34d` on `main`), with `simulate = False`. That was checked on
-2026-12-05 by a dry run of `tools/deploy_to_pi.py` (see below): with the CSV fix cherry-picked onto
-`deploy/supervisor`, no runtime file differed from the Pi's. It is started by hand with `/home/pi/kiln-start.sh` and stopped with
+supervisor merged) plus the CSV export fix, with `simulate = False`. That is commit `1cc0047` on the
+`deploy/supervisor` branch (the CSV fix is `431e34d` on `main`). A dry run of `tools/deploy_to_pi.py` on
+2026-12-05 found no runtime file differing, and the Pi's `DEPLOYED_COMMIT` now records it (see below). It is started by hand with `/home/pi/kiln-start.sh` and stopped with
 `/home/pi/kiln-stop.sh` (pid file and port check). The systemd unit is staged as
 `kiln-controller.service.pending` but **not installed or enabled**. An earlier spare 32 GB card was
 rejected because it showed filesystem corruption within minutes of first boot; the card was built with a
