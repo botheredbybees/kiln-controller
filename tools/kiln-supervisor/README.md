@@ -61,6 +61,17 @@ kiln cools more slowly than any schedule worth asking for (the first cool-down n
 below 500 C and ran hours behind), and nothing in a bisque matters below quartz inversion. Let the kiln
 cool with the lid shut. The controller can only slow cooling by feeding heat, never speed it up.
 
+## bisque-850c-thick.json
+
+`bisque-850c` for large or thick-based pieces (17.9 hours including the cool-down). Written after the
+4 to 5 December 2026 firing, when a large thrown bowl with a 10 mm base and an iron oxide slip on its
+inside burst before the kiln was opened (smaller bowls in the same firing survived). The likely cause is
+steam trapped behind the slip, so only the low-temperature part changes: 30 C/h from 90 to 120 C, a 2 hour
+hold at 120 C, then 100 C/h (was 200) up to 316 C. Everything from 316 C up is the same as `bisque-850c`.
+The cause is a judgement from one photo and the temperature log, and this profile has not been fired.
+Dry thick ware thoroughly first: weigh it on two days a day apart, and it is dry when the weight stops falling.
+Open the kiln below about 100 C.
+
 ## raku.json
 
 Heats bisqued, glazed raku pots to 850 C and stops, so they can be lifted out hot into sawdust (6.5 hours).
