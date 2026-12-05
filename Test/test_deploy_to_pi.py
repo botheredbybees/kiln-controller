@@ -259,3 +259,41 @@ def test_the_mismatch_check_can_be_overridden_on_purpose(monkeypatch):
     calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"), installed=wrong)
     assert deploy.main(["HEAD", "--apply", "--no-restart", "--allow-dependency-mismatch"]) == 0
     assert any("--backup" in extra for extra in calls["rsync"])
+
+
+# --- an oven that cannot be read is not an oven that is down ------------------
+
+
+def _status_with(monkeypatch, exc):
+    def boom(host, port):
+        raise exc
+
+    monkeypatch.setattr(deploy, "connect_status", boom)
+    return deploy.oven_status("kiln-rpi.local", 8081)
+
+
+def test_a_missing_websocket_module_is_unknown_not_down(monkeypatch):
+    status, why = _status_with(monkeypatch, ImportError("No module named 'websocket'"))
+    assert status == "unknown"
+    assert "websocket" in why
+
+
+def test_a_refused_connection_is_down(monkeypatch):
+    status, _why = _status_with(monkeypatch, ConnectionRefusedError("refused"))
+    assert status == "down"
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("timed out"), OSError("no route"), ValueError("x")])
+def test_any_other_failure_to_connect_is_unknown_because_a_slow_pi_may_still_be_firing(
+    monkeypatch, exc
+):
+    status, _why = _status_with(monkeypatch, exc)
+    assert status == "unknown"
+
+
+def test_apply_is_refused_when_the_oven_cannot_be_read(monkeypatch, capsys):
+    calls = _stub_pi(monkeypatch, ("unknown", "cannot read the oven state"))
+    assert deploy.main(["HEAD", "--apply"]) == 1
+    assert "REFUSED" in capsys.readouterr().out
+    assert all("-n" in extra for extra in calls["rsync"])  # nothing was written
+    assert not any("DEPLOYED_COMMIT" in c and "cat >" in c for c in calls["ssh"])

@@ -197,14 +197,23 @@ def ssh(target, command, input=None):
     )
 
 
-def oven_status(host, port):
-    """("idle" | "busy" | "down", why), read from the controller's /status feed."""
-    try:
-        import websocket  # websocket-client, a dependency of this project
+def connect_status(host, port):
+    import websocket  # websocket-client, a dependency of this project
 
-        ws = websocket.create_connection("ws://%s:%d/status" % (host, port), timeout=10)
-    except Exception as e:
+    return websocket.create_connection("ws://%s:%d/status" % (host, port), timeout=10)
+
+
+def oven_status(host, port):
+    """("idle" | "busy" | "down" | "unknown", why), read from the controller's
+    /status feed. "down" means the connection was refused and nothing else:
+    a missing module here, a timeout from a Pi too busy to answer, or no
+    route are all "unknown", because the oven may well be firing."""
+    try:
+        ws = connect_status(host, port)
+    except ConnectionRefusedError as e:
         return "down", "the controller is not reachable on port %d (%s)" % (port, e)
+    except Exception as e:
+        return "unknown", "could not read the oven state, so I cannot tell if it is firing (%s)" % e
     try:
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -383,8 +392,8 @@ def main(argv=None):
         if not args.apply:
             print("\nDry run: nothing was changed. Add --apply to deploy.")
             return 0
-        if status == "busy":
-            print("\nREFUSED: %s. Stop the firing first; nothing was changed." % why)
+        if status not in ("idle", "down"):
+            print("\nREFUSED: %s. Nothing was changed." % why)
             return 1
         if (mismatches or have is None) and not args.allow_dependency_mismatch:
             print(
