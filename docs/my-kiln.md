@@ -38,13 +38,17 @@ thermocouple on the wrong pins.
 | GND | 9 | ground | not configured |
 | (not wired) | | GPIO10 | `spi_mosi = board.D10` |
 | SSR `+` (terminal 3) | 16 | GPIO23 | `gpio_heat = board.D23`, `gpio_heat_invert = False` |
-| SSR ground (terminal 2) | 6 | ground | not configured |
+| SSR `-` (terminal 4) | 6 | ground | not configured |
 
-The SSR pin is confirmed by the build guide (step 5: Pi pin 16 to the SSR `+` terminal, pin 6 to
-terminal 2) **and by the Pi's own live config** (`gpio_heat = 23`, thermocouple data/chip-select/clock
+The SSR pin is confirmed by the build guide (step 5: Pi pin 16 to the SSR `+` terminal) **and by the Pi's own live config** (`gpio_heat = 23`, thermocouple data/chip-select/clock
 on 17/27/22). The polarity is confirmed: the running code drives the pin HIGH for heat and LOW for off,
 and on 2026-11-22 GPIO 23 was read high while heat was commanded and low after Stop (see the hardware
 test below), so `gpio_heat_invert = False`.
+
+**SSR terminals.** The Fotek SSR-25DA's label (photographed 2026-12-06): terminals 1 and 2 are the AC load side
+(24 to 380 VAC) and terminals 3 (`+`) and 4 (`-`) are the 3 to 32 VDC input. The Instructable's step 5 says to
+connect Pi pin 6 to "terminal 2", which is a mains terminal; it should say terminal 4. An earlier version of
+this table repeated that slip. Check the label on your own SSR, because pinouts differ between makers.
 
 ## Settings changed on the Pi (as deployed 2026-11-22)
 
