@@ -160,9 +160,20 @@ card, hostname `kiln-rpi`, page at `http://kiln-rpi.local:8081/` (the address co
 `/home/pi/kiln-controller` is the fork's `deploy/supervisor` build (the fix branches and the firing
 supervisor merged) plus the CSV export fix, with `simulate = False`. That is commit `1cc0047` on the
 `deploy/supervisor` branch (the CSV fix is `431e34d` on `main`). A dry run of `tools/deploy_to_pi.py` on
-2026-12-05 found no runtime file differing, and the Pi's `DEPLOYED_COMMIT` now records it (see below). It is started by hand with `/home/pi/kiln-start.sh` and stopped with
-`/home/pi/kiln-stop.sh` (pid file and port check). The systemd unit is staged as
-`kiln-controller.service.pending` but **not installed or enabled**. An earlier spare 32 GB card was
+2026-12-05 found no runtime file differing, and the Pi's `DEPLOYED_COMMIT` now records it (see below).
+
+The controller runs as the systemd service `kiln-controller`, installed and enabled on
+2026-12-04 (09:21) and started at every boot. It comes up **idle** and never resumes a firing
+(`automatic_restarts = False`), and the unit deliberately has no `Restart=`, so a crash does not silently
+bring the heater controller back. Its log is the journal (`journalctl -u kiln-controller`), not
+`/home/pi/kiln.log`. Restart it with `sudo systemctl restart kiln-controller`, which `tools/deploy_to_pi.py` does
+when the service is active. `/home/pi/kiln-start.sh` and `kiln-stop.sh` predate the service: they start a copy
+by hand with a pid file and write `kiln.log`, and they must not be used while the service is active (a stale pid
+file makes the stop do nothing and the start refuse). The old `kiln-controller.service.pending` file in
+`/home/pi` is a leftover. From 2026-12-05 11:03 until the Pi rebooted on 2026-12-06 the running controller
+was a hand-started one, so the service was enabled but not the process that was running.
+
+An earlier spare 32 GB card was
 rejected because it showed filesystem corruption within minutes of first boot; the card was built with a
 write-then-read-back check of the image.
 

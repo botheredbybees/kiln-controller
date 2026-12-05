@@ -153,13 +153,25 @@ def matching_pins():
     return deploy.runtime_pins(deploy.git("show", "HEAD:pyproject.toml"))
 
 
-def _stub_pi(monkeypatch, oven, installed=None):
+def _stub_pi(monkeypatch, oven, installed=None, systemd=False, pids=("100", "200"), start_rc=0):
     """replace ssh, rsync, the oven check and the remote file read; return
-    the list of rsync argument lists, so a test can see what was attempted."""
+    the list of rsync argument lists, so a test can see what was attempted.
+    systemd: the kiln-controller service is active on the Pi. pids: what the
+    Pi reports as the controller's process id, in turn (before, after).
+    start_rc: the exit code of kiln-start.sh."""
+    import itertools
+
     calls = {"rsync": [], "ssh": []}
+    pid_feed = itertools.cycle(pids)
 
     def fake_ssh(target, command, input=None):
         calls["ssh"].append(command)
+        if "is-active" in command:
+            return _Done("", 0 if systemd else 3)
+        if "MainPID" in command or "kiln.pid" in command:
+            return _Done(next(pid_feed) + "\n")
+        if "kiln-start" in command and start_rc:
+            return _Done("port 8081 is already in use: not starting a second controller", start_rc)
         return _Done("")
 
     def fake_rsync(paths, srcdir, target, remote_dir, extra):
@@ -387,3 +399,60 @@ def test_a_deploy_does_not_restart_if_a_firing_starts_after_the_files_went_on(
     monkeypatch.setattr(deploy, "oven_status", lambda host, port: next(answers))
     assert deploy.main(["HEAD", "--apply"]) == 1
     assert _restart_calls(calls) == []
+
+
+# --- the controller may be run by systemd, and a restart must really happen ---
+
+
+def _systemd_restarts(calls):
+    return [c for c in calls["ssh"] if "systemctl restart" in c]
+
+
+def test_restart_goes_through_systemd_when_the_service_is_active(monkeypatch, no_sleep):
+    calls = _stub_pi(monkeypatch, ("idle", "ok"), systemd=True)
+    assert deploy.main(["--restart-only", "--apply"]) == 0
+    assert len(_systemd_restarts(calls)) == 1
+    assert _restart_calls(calls) == []  # the pid-file scripts are not used
+
+
+def test_restart_does_not_use_systemd_when_the_service_is_not_active(monkeypatch, no_sleep):
+    calls = _stub_pi(monkeypatch, ("idle", "ok"), systemd=False)
+    assert deploy.main(["--restart-only", "--apply"]) == 0
+    assert _systemd_restarts(calls) == []
+    assert len(_restart_calls(calls)) == 2
+
+
+def test_a_restart_that_left_the_same_process_running_is_a_failure(monkeypatch, no_sleep, capsys):
+    _stub_pi(monkeypatch, ("idle", "ok"), systemd=True, pids=("100",))
+    assert deploy.main(["--restart-only", "--apply"]) == 1
+    assert "same process" in capsys.readouterr().out
+
+
+def test_a_restart_with_no_process_afterwards_is_a_failure(monkeypatch, no_sleep, capsys):
+    _stub_pi(monkeypatch, ("idle", "ok"), systemd=True, pids=("100", ""))
+    assert deploy.main(["--restart-only", "--apply"]) == 1
+    assert "could not find" in capsys.readouterr().out
+
+
+def test_a_start_script_that_refuses_is_a_failure_even_if_the_oven_reads_idle(
+    monkeypatch, no_sleep, capsys
+):
+    # a stale pid file made the stop script do nothing, so the port is still in use
+    _stub_pi(monkeypatch, ("idle", "ok"), systemd=False, start_rc=1, pids=("100",))
+    assert deploy.main(["--restart-only", "--apply"]) == 1
+    assert "refused" in capsys.readouterr().out
+
+
+def test_a_failed_systemd_restart_is_reported(monkeypatch, no_sleep, capsys):
+    calls = _stub_pi(monkeypatch, ("idle", "ok"), systemd=True)
+    real = deploy.ssh
+
+    def failing(target, command, input=None):
+        if "systemctl restart" in command:
+            calls["ssh"].append(command)
+            return _Done("", 1)
+        return real(target, command, input)
+
+    monkeypatch.setattr(deploy, "ssh", failing)
+    assert deploy.main(["--restart-only", "--apply"]) == 1
+    assert "systemd" in capsys.readouterr().out

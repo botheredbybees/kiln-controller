@@ -293,31 +293,88 @@ def installed_packages(target, remote_dir):
 # ---------------------------------------------------------------------------
 
 
+SERVICE = "kiln-controller"
+PID_FILE = "/home/pi/kiln.pid"
+
+
+def controller_mode(target):
+    """ "systemd" if the Pi runs the controller as the kiln-controller service,
+    else "scripts" (started by hand with kiln-start.sh)."""
+    r = ssh(target, "timeout 30 systemctl is-active --quiet %s" % SERVICE)
+    return "systemd" if r.returncode == 0 else "scripts"
+
+
+def controller_pid(target, mode):
+    """the controller's process id as the Pi reports it, or None."""
+    if mode == "systemd":
+        command = "systemctl show -p MainPID --value %s" % SERVICE
+    else:
+        command = "cat %s" % PID_FILE
+    r = ssh(target, command)
+    out = r.stdout.strip() if r.returncode == 0 else ""
+    return out if out.isdigit() and out != "0" else None
+
+
 def restart_controller(target, host, port, rollback=None):
-    """check the oven is idle once more, then stop and start the controller
-    with the Pi's own scripts and wait for it to answer. Returns an exit code."""
+    """check the oven is idle once more, then restart the controller (through
+    systemd if it runs as a service, else with the Pi's scripts), wait for it
+    to answer, and check it is really a new process. Returns an exit code.
+
+    An oven that reads IDLE proves nothing about a restart: if the stop did
+    nothing (a stale pid file) and the start refused (port in use), the old
+    process still answers."""
+
+    def finish(code):
+        if rollback:
+            print("rollback: " + rollback)
+        return code
+
     status, why = oven_status(host, port)
     if status != "idle":
         print("NOT RESTARTED: %s. The running controller still has the code it started with." % why)
-        if rollback:
-            print("rollback: " + rollback)
-        return 1
-    stopped = ssh(target, STOP_SCRIPT)
-    print(stopped.stdout.strip() or stopped.stderr.strip())
-    if stopped.returncode != 0:
-        print("the stop script failed; not starting a second controller")
-        return 1
-    started = ssh(target, START_SCRIPT)
-    print(started.stdout.strip() or started.stderr.strip())
+        return finish(1)
+    mode = controller_mode(target)
+    before = controller_pid(target, mode)
+    if mode == "systemd":
+        print("restarting through systemd (the %s service is active)" % SERVICE)
+        restarted = ssh(target, "sudo -n systemctl restart %s" % SERVICE)
+        if restarted.returncode != 0:
+            print(
+                "the systemd restart failed: %s"
+                % (restarted.stderr.strip() or restarted.stdout.strip() or "no message")
+            )
+            return finish(1)
+    else:
+        stopped = ssh(target, STOP_SCRIPT)
+        print(stopped.stdout.strip() or stopped.stderr.strip())
+        if stopped.returncode != 0:
+            print("the stop script failed; not starting a second controller")
+            return finish(1)
+        started = ssh(target, START_SCRIPT)
+        print(started.stdout.strip() or started.stderr.strip())
+        if started.returncode != 0:
+            print("the start script refused or failed, so the controller was NOT restarted")
+            return finish(1)
     for _ in range(30):
         time.sleep(3)
         status, why = oven_status(host, port)
         if status != "down":
             break
     print("after restart: %s: %s" % (status.upper(), why))
-    if rollback:
-        print("rollback: " + rollback)
-    return 0 if status == "idle" else 1
+    after = controller_pid(target, mode)
+    if after is None:
+        print(
+            "could not find the controller's process id afterwards, so I cannot confirm a restart"
+        )
+        return finish(1)
+    if after == before:
+        print(
+            "NOT RESTARTED: it is the same process (pid %s) as before, still running the old code"
+            % after
+        )
+        return finish(1)
+    print("new controller process: pid %s (was %s)" % (after, before or "unknown"))
+    return finish(0 if status == "idle" else 1)
 
 
 def restart_only(args, target):
