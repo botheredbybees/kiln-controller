@@ -297,3 +297,93 @@ def test_apply_is_refused_when_the_oven_cannot_be_read(monkeypatch, capsys):
     assert "REFUSED" in capsys.readouterr().out
     assert all("-n" in extra for extra in calls["rsync"])  # nothing was written
     assert not any("DEPLOYED_COMMIT" in c and "cat >" in c for c in calls["ssh"])
+
+
+# --- --restart-only: restart a controller that predates what is on the Pi ----
+
+
+def _restart_calls(calls):
+    return [c for c in calls["ssh"] if "kiln-stop" in c or "kiln-start" in c]
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(deploy.time, "sleep", lambda s: None)
+
+
+def test_restart_only_dry_run_changes_nothing(monkeypatch, no_sleep, capsys):
+    calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"))
+    assert deploy.main(["--restart-only"]) == 0
+    assert _restart_calls(calls) == []
+    assert "would restart" in capsys.readouterr().out
+
+
+def test_restart_only_apply_stops_then_starts_and_copies_nothing(monkeypatch, no_sleep):
+    calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"))
+    assert deploy.main(["--restart-only", "--apply"]) == 0
+    restarts = _restart_calls(calls)
+    assert [("kiln-stop" in c) for c in restarts] == [True, False]
+    assert "kiln-start" in restarts[1]
+    assert calls["rsync"] == []
+    assert not any("DEPLOYED_COMMIT" in c and "cat >" in c for c in calls["ssh"])
+
+
+@pytest.mark.parametrize(
+    "state", [("busy", "the oven state is RUNNING"), ("unknown", "could not read the oven")]
+)
+def test_restart_only_apply_is_refused_unless_the_oven_is_idle(monkeypatch, no_sleep, state):
+    calls = _stub_pi(monkeypatch, state)
+    assert deploy.main(["--restart-only", "--apply"]) == 1
+    assert _restart_calls(calls) == []
+
+
+def test_restart_only_does_nothing_when_the_controller_is_not_running(
+    monkeypatch, no_sleep, capsys
+):
+    calls = _stub_pi(monkeypatch, ("down", "the controller is not reachable"))
+    assert deploy.main(["--restart-only", "--apply"]) == 1
+    assert _restart_calls(calls) == []
+    assert "not running" in capsys.readouterr().out
+
+
+def test_restart_only_checks_the_oven_again_just_before_stopping(monkeypatch, no_sleep):
+    calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"))
+    answers = iter([("idle", "ok"), ("busy", "a firing was started meanwhile")])
+    monkeypatch.setattr(deploy, "oven_status", lambda host, port: next(answers))
+    assert deploy.main(["--restart-only", "--apply"]) == 1
+    assert _restart_calls(calls) == []
+
+
+def test_restart_only_does_not_take_a_commit_or_install_options(monkeypatch):
+    _stub_pi(monkeypatch, ("idle", "ok"))
+    for argv in (
+        ["HEAD", "--restart-only"],
+        ["--restart-only", "--no-restart"],
+        ["--restart-only", "--allow-dependency-mismatch"],
+    ):
+        with pytest.raises(SystemExit) as e:
+            deploy.main(argv)
+        assert e.value.code == 2
+
+
+def test_a_commit_is_still_required_for_a_normal_deploy(monkeypatch):
+    _stub_pi(monkeypatch, ("idle", "ok"))
+    with pytest.raises(SystemExit) as e:
+        deploy.main(["--apply"])
+    assert e.value.code == 2
+
+
+def test_a_deploy_does_not_restart_if_a_firing_starts_after_the_files_went_on(
+    monkeypatch, no_sleep
+):
+    calls = _stub_pi(monkeypatch, ("idle", "the oven is IDLE with the heat off"))
+
+    def changed(paths, srcdir, target, remote_dir, extra):
+        calls["rsync"].append(list(extra))
+        return _Done(">fc.t...... lib/oven.py\n")
+
+    monkeypatch.setattr(deploy, "rsync", changed)
+    answers = iter([("idle", "ok"), ("busy", "a firing was started meanwhile")])
+    monkeypatch.setattr(deploy, "oven_status", lambda host, port: next(answers))
+    assert deploy.main(["HEAD", "--apply"]) == 1
+    assert _restart_calls(calls) == []

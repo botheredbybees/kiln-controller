@@ -5,8 +5,9 @@ The Pi has no git, so what it runs is whatever was last copied there. This
 tool copies an exact commit (git archive, never the working tree), and
 records which one in DEPLOYED_COMMIT on the Pi.
 
-    uv run python tools/deploy_to_pi.py <commit>            # dry run: show the plan
-    uv run python tools/deploy_to_pi.py <commit> --apply    # deploy and restart
+    venv/bin/python tools/deploy_to_pi.py <commit>            # dry run: show the plan
+    venv/bin/python tools/deploy_to_pi.py <commit> --apply    # deploy and restart
+    venv/bin/python tools/deploy_to_pi.py --restart-only --apply   # restart only, copy nothing
 
 Rules it keeps, because the controller switches a mains heater:
   * It changes nothing without --apply.
@@ -292,11 +293,69 @@ def installed_packages(target, remote_dir):
 # ---------------------------------------------------------------------------
 
 
+def restart_controller(target, host, port, rollback=None):
+    """check the oven is idle once more, then stop and start the controller
+    with the Pi's own scripts and wait for it to answer. Returns an exit code."""
+    status, why = oven_status(host, port)
+    if status != "idle":
+        print("NOT RESTARTED: %s. The running controller still has the code it started with." % why)
+        if rollback:
+            print("rollback: " + rollback)
+        return 1
+    stopped = ssh(target, STOP_SCRIPT)
+    print(stopped.stdout.strip() or stopped.stderr.strip())
+    if stopped.returncode != 0:
+        print("the stop script failed; not starting a second controller")
+        return 1
+    started = ssh(target, START_SCRIPT)
+    print(started.stdout.strip() or started.stderr.strip())
+    for _ in range(30):
+        time.sleep(3)
+        status, why = oven_status(host, port)
+        if status != "down":
+            break
+    print("after restart: %s: %s" % (status.upper(), why))
+    if rollback:
+        print("rollback: " + rollback)
+    return 0 if status == "idle" else 1
+
+
+def restart_only(args, target):
+    """--restart-only: no git, no copy, no marker; just restart a controller
+    that was started before the files on the Pi were last changed."""
+    status, why = oven_status(args.host, args.port)
+    print("oven    %s: %s" % (status.upper(), why))
+    if status == "down":
+        print(
+            "the controller is not running, so there is nothing to restart. Start it with %s"
+            % START_SCRIPT
+        )
+        return 1
+    if status != "idle":
+        print("\nREFUSED: %s. Nothing was changed." % why)
+        return 1
+    if not args.apply:
+        print(
+            "\nDry run: nothing was changed. Add --apply to restart (would restart the controller)."
+        )
+        return 0
+    return restart_controller(target, args.host, args.port)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Deploy one commit to the kiln's Pi (dry run unless --apply)."
     )
-    ap.add_argument("commit", help="the commit, branch or tag to deploy (required, never implied)")
+    ap.add_argument(
+        "commit",
+        nargs="?",
+        help="the commit, branch or tag to deploy (required, never implied; not used with --restart-only)",
+    )
+    ap.add_argument(
+        "--restart-only",
+        action="store_true",
+        help="copy nothing; only restart the controller (use after a deploy that could not restart it)",
+    )
     ap.add_argument(
         "--apply", action="store_true", help="actually deploy; without it nothing changes"
     )
@@ -315,6 +374,17 @@ def main(argv=None):
     ap.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = ap.parse_args(argv)
+
+    if args.restart_only:
+        if args.commit or args.no_restart or args.allow_dependency_mismatch:
+            ap.error("--restart-only copies nothing, so it takes no commit and no install options")
+        target = "%s@%s" % (args.user, args.host)
+        if ssh(target, "true").returncode != 0:
+            print("cannot ssh to %s (key login required); nothing done" % target)
+            return 2
+        return restart_only(args, target)
+    if not args.commit:
+        ap.error("a commit is required (or use --restart-only)")
 
     commit = git("rev-parse", "--verify", args.commit + "^{commit}").strip()
     subject = git("log", "-1", "--format=%s", commit).strip()
@@ -464,29 +534,7 @@ def main(argv=None):
         print("rollback: " + rollback)
         return 0
 
-    status, why = oven_status(args.host, args.port)
-    if status != "idle":
-        print(
-            "NOT RESTARTED: %s. The files are installed but the running controller still has its old code."
-            % why
-        )
-        print("rollback: " + rollback)
-        return 1
-    stopped = ssh(target, STOP_SCRIPT)
-    print(stopped.stdout.strip() or stopped.stderr.strip())
-    if stopped.returncode != 0:
-        print("the stop script failed; not starting a second controller")
-        return 1
-    started = ssh(target, START_SCRIPT)
-    print(started.stdout.strip() or started.stderr.strip())
-    for _ in range(30):
-        time.sleep(3)
-        status, why = oven_status(args.host, args.port)
-        if status != "down":
-            break
-    print("after restart: %s: %s" % (status.upper(), why))
-    print("rollback: " + rollback)
-    return 0 if status == "idle" else 1
+    return restart_controller(target, args.host, args.port, rollback)
 
 
 if __name__ == "__main__":

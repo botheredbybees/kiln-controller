@@ -168,9 +168,17 @@ The Pi has no git, so what it runs is whatever was last copied there. Use `tools
 one exact commit (never the working tree) and records it in `/home/pi/kiln-controller/DEPLOYED_COMMIT`:
 
 ```
-uv run python tools/deploy_to_pi.py <commit>           # dry run: what would change, and by how many lines
-uv run python tools/deploy_to_pi.py <commit> --apply   # deploy, compile on the Pi, restart
+venv/bin/python tools/deploy_to_pi.py <commit>           # dry run: what would change, and by how many lines
+venv/bin/python tools/deploy_to_pi.py <commit> --apply   # deploy, compile on the Pi, restart
+venv/bin/python tools/deploy_to_pi.py --restart-only --apply   # copy nothing, just restart the controller
 ```
+
+Run it with the project's `venv/bin/python` (it needs `websocket-client`), not `uv run`: without
+`UV_PROJECT_ENVIRONMENT=venv`, `uv run` tries to build `lgpio` and fails where `swig` is missing. If the oven
+status cannot be read (a missing module, a timeout) the tool reports it as `UNKNOWN` and refuses to apply; only a
+refused connection counts as the controller being down. `--restart-only` is for when files were installed but the
+controller could not be restarted (it still has its old code in memory): it takes no commit, applies the same
+idle-with-heat-off check twice, and leaves `DEPLOYED_COMMIT` alone.
 
 It changes nothing without `--apply`, refuses unless the controller reports IDLE with the heat off (and checks
 again before the restart), never touches `config.py`, `db/`, `storage/`, `state.json` or `venv/`, never deletes
