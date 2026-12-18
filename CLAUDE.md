@@ -16,7 +16,7 @@ A personal fork of [jbruce12000/kiln-controller](https://github.com/jbruce12000/
 ```
 make dev-setup                        # venv/ + uv sync (installs uv if missing)
 UV_PROJECT_ENVIRONMENT=venv uv sync   # just the dependencies, into the gitignored venv/
-uv run pytest Test -q                 # full suite (762 tests, about 5 s)
+uv run pytest Test -q                 # full suite (about 1000 tests, about 10 s)
 uv run pytest Test/test_Profile.py -q # one file; add -k name for one test
 uv run ruff check .                   # lint (Pyflakes rules only, line length 100)
 uv run ruff format .                  # formatter
@@ -44,6 +44,9 @@ uv run python kiln-controller.py      # run the server
 - **`config.py` is tracked and is also rewritten by the web UI** (`/api/config/editor`), so local edits on a Pi show up as a diff against upstream.
 - **`.env` holds secrets.** A `.env` in the repo root has the kiln Pi's Wi-Fi and account passwords. It is gitignored. Never print, log, commit or paste it; read a value only to use it, and never include one in a command line that is echoed.
 - **The shipped SPI pins** (`spi_sclk = D17`, `spi_miso = D27`, `spi_cs = D22`) are not this kiln's wiring; see `docs/my-kiln.md`.
+- **Sensor selection: `max31855` wins.** `RealBoard.choose_tempsensor` in `lib/oven.py` tests `config.max31855` first. To use a MAX31856 (any thermocouple type, needs the extra MOSI wire) set `max31855 = 0` **and** `max31856 = 1`, plus `thermocouple_type` and `ac_freq_50hz`. Setting only `max31856 = 1` silently keeps the MAX31855 driver, which reads K only. The shipped file has `max31855 = 1`.
+- **MAX31856 fault messages.** The Adafruit library turns open-circuit detection on at start, so an unconnected input raises `Max31856_Error: not connected` (`raw: open_tc`). Shorted inputs read the board's own cold-junction temperature, which makes a good bench check. `open_tc` and `tc_range` alternating about every half second means a loose or intermittent joint, not a bad sensor. The controller then reads 0 with `temp_errors` high, and a run aborts in under a second.
+- **A hot probe at start shortens a firing.** A run starts at the point on the profile that matches the current temperature (the resume-style seek), so starting with the probe warm from a heat gun or a previous firing begins mid-profile, not at the top. A heat gun on the probe is a quick polarity and conversion test: a correct pair rises with the heat, and a reversed pair falls. Check polarity before the controller is allowed to drive the heater, because a reversed pair makes it see the kiln cooling while it heats.
 - **Display-scale settings.** `throttle_below_temp` and `throttle_percent` limit heating at low temperatures and are also in the display scale, so convert `throttle_below_temp` with the others.
 
 ## Known defects (reviewed 2026-11-22, unfixed upstream)
