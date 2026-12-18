@@ -201,3 +201,88 @@ def band_report(samples, width=100.0):
             }
         )
     return out
+
+
+HUNT_SMOOTH = 30.0  # s; the error is averaged over this before looking for swings
+HUNT_GAP = 60.0  # s; a longer gap between samples splits the record
+HUNT_SPREAD = 0.25  # a half-swing may differ this much from the run's median
+
+
+def _smoothed_error(samples):
+    """temp - target averaged over the trailing HUNT_SMOOTH seconds"""
+    out = []
+    lo = 0
+    total = 0.0
+    errs = [s["temp"] - s["target"] for s in samples]
+    for k, s in enumerate(samples):
+        total += errs[k]
+        while samples[lo]["runtime"] < s["runtime"] - HUNT_SMOOTH:
+            total -= errs[lo]
+            lo += 1
+        out.append(total / (k - lo + 1))
+    return out
+
+
+def _best_run(samples, min_cycles, min_amplitude):
+    """the longest run of regular half-swings in one unbroken stretch of
+    samples, as (half_swings, durations, peaks, t_start, t_end) or None"""
+    if len(samples) < 3:
+        return None
+    err = _smoothed_error(samples)
+    cross = []  # (time, index) of each sign change
+    for k in range(1, len(err)):
+        if (err[k - 1] < 0) != (err[k] < 0):
+            cross.append((samples[k]["runtime"], k))
+    halves = []  # (duration, peak, t_start, t_end)
+    for (t0, k0), (t1, k1) in zip(cross, cross[1:]):
+        peak = max(abs(e) for e in err[k0:k1])
+        halves.append((t1 - t0, peak, t0, t1))
+    best = None
+    for i in range(len(halves)):
+        run = []
+        for h in halves[i:]:
+            if h[1] < min_amplitude:
+                break
+            durations = sorted(x[0] for x in run + [h])
+            median = durations[len(durations) // 2]
+            if any(abs(x[0] - median) > HUNT_SPREAD * median for x in run + [h]):
+                break
+            run.append(h)
+        if best is None or len(run) > len(best):
+            best = run
+    if not best or len(best) < 2 * min_cycles:
+        return None
+    return best
+
+
+def detect_hunting(samples, min_cycles=4, min_amplitude=1.0):
+    """a regular swing of the error about zero: at least min_cycles full
+    cycles in a row, each half-swing within HUNT_SPREAD of the run's median
+    length, each peaking at min_amplitude C or more once the error has been
+    averaged over HUNT_SMOOTH seconds. Returns {"period_s", "amplitude",
+    "cycles", "t_start", "t_end"} for the longest such run, else None.
+    A single overshoot, noise, or an irregular swing does not count."""
+    segments = []
+    current = []
+    for s in samples:
+        if current and s["runtime"] - current[-1]["runtime"] > HUNT_GAP:
+            segments.append(current)
+            current = []
+        current.append(s)
+    if current:
+        segments.append(current)
+    best = None
+    for seg in segments:
+        run = _best_run(seg, min_cycles, min_amplitude)
+        if run and (best is None or len(run) > len(best)):
+            best = run
+    if best is None:
+        return None
+    durations = sorted(h[0] for h in best)
+    return {
+        "period_s": 2.0 * durations[len(durations) // 2],
+        "amplitude": sum(h[1] for h in best) / len(best),
+        "cycles": len(best) / 2.0,
+        "t_start": best[0][2],
+        "t_end": best[-1][3],
+    }

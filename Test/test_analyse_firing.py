@@ -298,3 +298,71 @@ def test_corner_overshoot_is_none_without_a_corner():
     samples = [sample(2.0 * k, temp=200.0 + 0.1 * k, target=200.0 + 0.1 * k) for k in range(400)]
     (band,) = af.band_report(samples)
     assert band["corner_overshoot"] is None
+
+
+def swinging(amplitude, period, seconds=3000.0, step=2.0):
+    import math
+
+    out = []
+    for k in range(int(seconds / step)):
+        t = k * step
+        out.append(
+            sample(t, temp=500.0 + amplitude * math.sin(2 * math.pi * t / period), target=500.0)
+        )
+    return out
+
+
+def test_detect_hunting_finds_sine_error():
+    h = af.detect_hunting(swinging(3.0, 300.0))
+    assert h is not None
+    assert h["period_s"] == pytest.approx(300.0, rel=0.05)
+    assert h["amplitude"] == pytest.approx(3.0, rel=0.1)
+    assert h["cycles"] >= 4
+    assert h["t_start"] < h["t_end"]
+
+
+def test_detect_hunting_ignores_single_decaying_overshoot():
+    import math
+
+    samples = [
+        sample(2.0 * k, temp=500.0 + 5.0 * math.exp(-2.0 * k / 100.0), target=500.0)
+        for k in range(1500)
+    ]
+    assert af.detect_hunting(samples) is None
+
+
+def test_detect_hunting_ignores_noise():
+    import random
+
+    rng = random.Random(1)
+    samples = [
+        sample(2.0 * k, temp=500.0 + rng.uniform(-0.3, 0.3), target=500.0) for k in range(1500)
+    ]
+    assert af.detect_hunting(samples) is None
+
+
+def test_detect_hunting_ignores_a_swing_below_the_amplitude_floor():
+    assert af.detect_hunting(swinging(0.5, 300.0)) is None
+
+
+def test_detect_hunting_ignores_an_irregular_swing():
+    samples = []
+    t = 0.0
+    sign = 1.0
+    for half in range(30):
+        length = 100.0 if half % 2 else 400.0  # alternating half-periods
+        n = int(length / 2.0)
+        for k in range(n):
+            import math
+
+            samples.append(
+                sample(t, temp=500.0 + sign * 3.0 * math.sin(math.pi * k / n), target=500.0)
+            )
+            t += 2.0
+        sign = -sign
+    assert af.detect_hunting(samples) is None
+
+
+def test_detect_hunting_handles_too_few_samples():
+    assert af.detect_hunting([]) is None
+    assert af.detect_hunting(swinging(3.0, 300.0, seconds=20.0)) is None
