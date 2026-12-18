@@ -20,9 +20,13 @@ of one firing gave time constants of 155, 3700 and 76 minutes. So it
 reports measurements, and gives numbers only where the record supports them.
 """
 
+import argparse
 import json
 import os
 import sqlite3
+import sys
+import time
+import urllib.error
 import urllib.request
 
 
@@ -286,3 +290,171 @@ def detect_hunting(samples, min_cycles=4, min_amplitude=1.0):
         "t_start": best[0][2],
         "t_end": best[-1][3],
     }
+
+
+FLAG_RMS = 2.0  # C; a band tracking looser than this is flagged
+LAG_UNDER = -5.0  # C; this far under target ...
+LAG_FULL_ON = 50.0  # ... with the elements full on this much of the time is a power limit
+CORNER_NOTE = 5.0  # C; a corner overshoot bigger than this is mentioned
+KP_CUT = 2.0 / 3.0  # the one rule of thumb: cut kp by a third when it is hunting
+
+
+def _label(b):
+    return "%d to %d C" % (b["lo"], b["hi"])
+
+
+def verdict(bands, hunting, gains):
+    """what to make of the report, one line each, prefixed by kind:
+    keep (nothing to change), limit (the kiln cannot go that fast, which no
+    gain fixes), check (loose tracking: a tune would measure it), hunting,
+    and note. These thresholds are this tool's own calls, not measurements.
+    Numbers about the kiln are read off the record; the only gain it ever
+    suggests is cutting kp by a third when the output is hunting, and it
+    says that is a rule of thumb."""
+    if not bands:
+        return ["no verdict: no usable samples to judge"]
+    findings = []
+    notes = []
+    for b in bands:
+        if b["worst_under"] < LAG_UNDER and b["pct_full_on"] > LAG_FULL_ON:
+            findings.append(
+                "limit: %s: the probe fell %.1f C under target with the elements full on %.0f%% "
+                "of the time, so the kiln cannot climb that fast here. Gains cannot fix that: "
+                "slow the ramp in this band or check the elements."
+                % (_label(b), -b["worst_under"], b["pct_full_on"])
+            )
+        elif b["rms"] > FLAG_RMS:
+            findings.append(
+                "check: %s: rms error %.1f C (over %.1f, under %.1f), looser than %.1f C. The "
+                "gains may not suit this band; a tune with its target near %d C would measure "
+                "it (the tuner's kp scales with the span of the test)."
+                % (_label(b), b["rms"], b["worst_over"], -b["worst_under"], FLAG_RMS, b["hi"])
+            )
+        if b["corner_overshoot"] is not None and b["corner_overshoot"] > CORNER_NOTE:
+            notes.append(
+                "note: %s: %.1f C over target after a corner in the profile."
+                % (_label(b), b["corner_overshoot"])
+            )
+    if hunting:
+        line = (
+            "hunting: the error swung about zero for %.0f cycles of %.0f s with a peak of %.1f C "
+            "(measured, between %.0f s and %.0f s)."
+            % (
+                hunting["cycles"],
+                hunting["period_s"],
+                hunting["amplitude"],
+                hunting["t_start"],
+                hunting["t_end"],
+            )
+        )
+        if gains.get("kp"):
+            line += (
+                " kp was %.1f; as a rule of thumb, cut it by a third to about %.0f and fire again."
+                % (
+                    gains["kp"],
+                    gains["kp"] * KP_CUT,
+                )
+            )
+        findings.append(line)
+    if gains.get("kp") is None:
+        notes.append(
+            "note: the gains could not be inferred (fewer than %d samples inside the PID window)."
+            % MIN_GAIN_SAMPLES
+        )
+    if not findings:
+        worst = max(b["rms"] for b in bands)
+        findings.append(
+            "keep: tracking stayed within an rms of %.1f C in every band and nothing was "
+            "hunting, so this record gives no reason to change the gains." % worst
+        )
+    return findings + notes
+
+
+def format_report(data, kept, counts, gains, bands, hunting):
+    firing = data["firing"]
+    lines = []
+    started = firing.get("started_wall")
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(started)) if started else "unknown start"
+    lines.append(
+        "firing %s: %s, started %s, %.1f h of samples"
+        % (
+            firing.get("id", "?"),
+            firing.get("profile") or "unnamed",
+            when,
+            kept[-1]["runtime"] / 3600.0,
+        )
+    )
+    dropped = ", ".join(
+        "%d %s" % (v, k.replace("_", " ")) for k, v in counts.items() if k != "total" and v
+    )
+    lines.append(
+        "%d of %d samples used%s"
+        % (len(kept), counts["total"], " (left out: %s)" % dropped if dropped else "")
+    )
+    if gains["kp"] is not None or gains["kd"] is not None:
+        lines.append(
+            "gains in force, read back from p/err and d/ed: kp %s (%d samples), kd %s (%d samples)"
+            % (
+                "%.1f" % gains["kp"] if gains["kp"] is not None else "?",
+                gains["n_kp"],
+                "%.1f" % gains["kd"] if gains["kd"] is not None else "?",
+                gains["n_kd"],
+            )
+        )
+    else:
+        lines.append("gains in force: not enough samples inside the PID window to read them back")
+    lines.append("")
+    lines.append("band (C)      n    rms   over  under   duty  full-on    off  corner")
+    for b in bands:
+        corner = "-" if b["corner_overshoot"] is None else "%.1f" % b["corner_overshoot"]
+        lines.append(
+            "%4d-%-4d %6d %6.2f %6.2f %6.2f %6.0f%% %7.0f%% %5.0f%% %7s"
+            % (
+                b["lo"],
+                b["hi"],
+                b["n"],
+                b["rms"],
+                b["worst_over"],
+                b["worst_under"],
+                100 * b["mean_duty"],
+                b["pct_full_on"],
+                b["pct_off"],
+                corner,
+            )
+        )
+    lines.append(
+        "(bands are by target; over and under are the worst temp - target in C; duty is the share of time the elements were on)"
+    )
+    lines.append("")
+    lines.extend(verdict(bands, hunting, gains))
+    return lines
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Report how the PID did in one past firing (read-only)."
+    )
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--db", help="path to the controller's firings.db")
+    src.add_argument("--url", help="the controller's address, e.g. http://192.168.1.22:9099")
+    ap.add_argument("--id", type=int, required=True, help="firing id")
+    ap.add_argument("--width", type=float, default=100.0, help="band width in C (default 100)")
+    args = ap.parse_args(argv)
+    try:
+        data = load_from_db(args.db, args.id) if args.db else load_from_api(args.url, args.id)
+    except (LookupError, OSError, sqlite3.DatabaseError, ValueError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 1
+    kept, counts = usable(data["samples"])
+    if not kept:
+        print("error: firing %s has no usable samples" % args.id, file=sys.stderr)
+        return 1
+    gains = infer_gains(kept)
+    bands = band_report(kept, args.width)
+    hunting = detect_hunting(kept)
+    print("\n".join(format_report(data, kept, counts, gains, bands, hunting)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

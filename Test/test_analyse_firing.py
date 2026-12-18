@@ -366,3 +366,115 @@ def test_detect_hunting_ignores_an_irregular_swing():
 def test_detect_hunting_handles_too_few_samples():
     assert af.detect_hunting([]) is None
     assert af.detect_hunting(swinging(3.0, 300.0, seconds=20.0)) is None
+
+
+def band(lo, rms=0.3, over=0.5, under=-0.5, duty=0.4, on=0.0, off=20.0, corner=None):
+    return {
+        "lo": float(lo),
+        "hi": float(lo + 100),
+        "n": 500,
+        "rms": rms,
+        "worst_over": over,
+        "worst_under": under,
+        "mean_duty": duty,
+        "pct_full_on": on,
+        "pct_off": off,
+        "corner_overshoot": corner,
+    }
+
+
+GAINS = {"kp": 47.7, "kd": 1664.5, "n_kp": 900, "n_kd": 900}
+
+
+def test_verdict_keeps_good_tracking():
+    lines = af.verdict([band(400), band(500)], None, GAINS)
+    assert lines[0].startswith("keep:")
+    assert not [ln for ln in lines if ln.startswith(("check:", "limit:", "hunting:"))]
+
+
+def test_verdict_flags_lag_with_elements_saturated_as_a_power_limit():
+    lines = af.verdict([band(400), band(700, rms=3.0, under=-9.0, duty=0.97, on=80.0)], None, GAINS)
+    (line,) = [ln for ln in lines if ln.startswith("limit:")]
+    assert "700" in line and "800" in line and "full" in line
+    assert "kp" not in line.lower()
+    assert not lines[0].startswith("keep:")
+
+
+def test_verdict_flags_loose_tracking_without_saturation_as_a_tune_target():
+    lines = af.verdict([band(400), band(700, rms=3.0, duty=0.5, on=5.0)], None, GAINS)
+    (line,) = [ln for ln in lines if ln.startswith("check:")]
+    assert "700" in line and "tune" in line and "800" in line
+
+
+def test_verdict_hunting_reports_measurements_and_one_labelled_rule():
+    hunting = {
+        "period_s": 300.0,
+        "amplitude": 3.0,
+        "cycles": 6.0,
+        "t_start": 1000.0,
+        "t_end": 2800.0,
+    }
+    lines = af.verdict([band(500)], hunting, GAINS)
+    (line,) = [ln for ln in lines if ln.startswith("hunting:")]
+    assert "300" in line and "3.0" in line and "47.7" in line
+    assert "32" in line and "rule of thumb" in line
+
+
+def test_verdict_hunting_without_inferred_kp_gives_no_number():
+    hunting = {
+        "period_s": 300.0,
+        "amplitude": 3.0,
+        "cycles": 6.0,
+        "t_start": 1000.0,
+        "t_end": 2800.0,
+    }
+    nogains = {"kp": None, "kd": None, "n_kp": 3, "n_kd": 3}
+    (line,) = [ln for ln in af.verdict([band(500)], hunting, nogains) if ln.startswith("hunting:")]
+    assert "300" in line and "rule of thumb" not in line
+
+
+def test_verdict_notes_missing_gains_and_large_corner_overshoot():
+    nogains = {"kp": None, "kd": None, "n_kp": 3, "n_kd": 3}
+    lines = af.verdict([band(500, corner=6.5)], None, nogains)
+    assert any("could not be inferred" in ln for ln in lines)
+    assert any("corner" in ln and "6.5" in ln for ln in lines)
+    assert lines[0].startswith("keep:")
+
+
+def test_verdict_with_no_bands_says_there_is_nothing_to_judge():
+    (line,) = af.verdict([], None, GAINS)
+    assert line.startswith("no verdict:")
+
+
+def test_main_prints_report_for_db(db_path, capsys):
+    assert af.main(["--db", db_path, "--id", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "cone-6" in out
+    assert "band" in out
+    assert "5 of 5 samples" in out
+    assert any(ln.startswith("keep:") for ln in out.splitlines())
+
+
+def test_main_unknown_id_exits_1_with_a_one_line_error(db_path, capsys):
+    assert af.main(["--db", db_path, "--id", "99"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == "error: no firing 99 in %s" % db_path
+
+
+def test_main_firing_with_no_usable_samples_exits_1(tmp_path, capsys):
+    path = str(tmp_path / "t.db")
+    db = FiringDb(path, prune_on_start=False)
+    db.record_state(make_state(5000.0, 0.0, state="PAUSED"))
+    db.close()
+    assert af.main(["--db", path, "--id", "1"]) == 1
+    assert "no usable samples" in capsys.readouterr().err
+
+
+def test_main_unreachable_controller_exits_1(capsys, monkeypatch):
+    def refuse(url, timeout=None):
+        raise af.urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(af.urllib.request, "urlopen", refuse)
+    assert af.main(["--url", "http://pi:9099", "--id", "1"]) == 1
+    assert capsys.readouterr().err.startswith("error:")
