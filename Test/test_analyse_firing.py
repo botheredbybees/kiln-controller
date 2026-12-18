@@ -14,7 +14,9 @@ af = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(af)
 
 
-def make_state(run_started, runtime, temp=100.0, target=100.0, profile="p", state="RUNNING"):
+def make_state(
+    run_started, runtime, temp=100.0, target=100.0, profile="p", state="RUNNING", catching_up=False
+):
     return {
         "runtime": runtime,
         "temperature": temp,
@@ -24,7 +26,7 @@ def make_state(run_started, runtime, temp=100.0, target=100.0, profile="p", stat
         "totaltime": 1000,
         "cost": 0.1,
         "heat_rate": 50.0,
-        "catching_up": False,
+        "catching_up": catching_up,
         "temp_errors": 0,
         "profile": profile,
         "run_id": 1,
@@ -369,7 +371,9 @@ def test_detect_hunting_handles_too_few_samples():
     assert af.detect_hunting(swinging(3.0, 300.0, seconds=20.0)) is None
 
 
-def band(lo, rms=0.3, over=0.5, under=-0.5, duty=0.4, on=0.0, off=20.0, corner=None):
+def band(
+    lo, rms=0.3, over=0.5, under=-0.5, duty=0.4, on=0.0, off=20.0, corner=None, mean_error=0.0
+):
     return {
         "lo": float(lo),
         "hi": float(lo + 100),
@@ -377,6 +381,7 @@ def band(lo, rms=0.3, over=0.5, under=-0.5, duty=0.4, on=0.0, off=20.0, corner=N
         "rms": rms,
         "worst_over": over,
         "worst_under": under,
+        "mean_error": mean_error,
         "mean_duty": duty,
         "pct_full_on": on,
         "pct_off": off,
@@ -394,7 +399,11 @@ def test_verdict_keeps_good_tracking():
 
 
 def test_verdict_flags_lag_with_elements_saturated_as_a_power_limit():
-    lines = af.verdict([band(400), band(700, rms=3.0, under=-9.0, duty=0.97, on=80.0)], None, GAINS)
+    lines = af.verdict(
+        [band(400), band(700, rms=3.0, under=-9.0, duty=0.97, on=80.0, mean_error=-3.0)],
+        None,
+        GAINS,
+    )
     (line,) = [ln for ln in lines if ln.startswith("limit:")]
     assert "700" in line and "800" in line and "full" in line
     assert "kp" not in line.lower()
@@ -517,3 +526,190 @@ def test_main_ignores_the_stray_sample_after_the_end(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "0-100" not in out
     assert any(ln.startswith("keep:") for ln in out.splitlines())
+
+
+# ---- review fixes: the verdict must reach "limit" from real band_report output ----
+
+
+def ramp_near(target0, rate, err, heat, n=1200, **over):
+    return [
+        sample(
+            2.0 * k,
+            temp=target0 + rate * 2.0 * k + err,
+            target=target0 + rate * 2.0 * k,
+            heat=heat,
+            **over,
+        )
+        for k in range(n)
+    ]
+
+
+def test_band_report_has_the_mean_error():
+    (b,) = af.band_report(ramp_near(1150.0, 0.0, -4.0, 2.0, n=50))
+    assert b["mean_error"] == pytest.approx(-4.0)
+
+
+def test_verdict_calls_a_full_power_lag_inside_the_pid_window_a_limit():
+    # the reviewer's failing input: 4 C under target, elements full on
+    samples = ramp_near(1150.0, 0.02, -4.0, 2.0)
+    lines = af.verdict(af.band_report(samples), None, GAINS)
+    assert any(ln.startswith("limit:") and "1100 to 1200" in ln for ln in lines)
+    assert not any(ln.startswith("check:") for ln in lines)
+    assert not lines[0].startswith("keep:")
+
+
+def test_verdict_calls_passive_cooling_a_note_not_a_reason_to_tune():
+    # the reviewer's failing input: 5.4 C over target, elements off
+    samples = ramp_near(1100.0, 0.0, 5.4, 0.0, n=600)
+    lines = af.verdict(af.band_report(samples), None, GAINS)
+    assert not any(ln.startswith("check:") for ln in lines)
+    assert any(ln.startswith("note:") and "cool" in ln and "1100 to 1200" in ln for ln in lines)
+
+
+def test_verdict_still_flags_loose_tracking_that_is_neither_lag_nor_cooling():
+    errs = [3.0, -3.0] * 200
+    samples = [sample(2.0 * k, temp=700.0 + e, target=700.0, heat=1.0) for k, e in enumerate(errs)]
+    lines = af.verdict(af.band_report(samples), None, GAINS)
+    assert any(ln.startswith("check:") and "700 to 800" in ln for ln in lines)
+
+
+def test_catching_up_by_band_adds_up_the_time_and_the_direction():
+    samples = ramp_near(1100.0, 0.0, -8.0, 2.0, n=300, catching_up=1) + ramp_near(
+        1100.0, 0.0, 0.0, 1.0, n=100
+    )
+    got = af.catching_up_by_band(samples)
+    assert got == {1100.0: {"seconds": pytest.approx(600.0), "mean_error": pytest.approx(-8.0)}}
+
+
+def test_catching_up_by_band_ignores_idle_samples():
+    samples = [sample(0.0, state="IDLE", catching_up=1), sample(2.0)]
+    assert af.catching_up_by_band(samples) == {}
+
+
+def test_verdict_reports_time_spent_catching_up_and_does_not_say_keep():
+    kept = ramp_near(1100.0, 0.0, 0.0, 1.0, n=3200)
+    behind = ramp_near(1100.0, 0.0, -8.0, 2.0, n=3000, catching_up=1)
+    catching = af.catching_up_by_band(kept + behind)
+    lines = af.verdict(af.band_report(kept), None, GAINS, catching)
+    (line,) = [ln for ln in lines if ln.startswith("limit:")]
+    assert "1100 to 1200" in line and "100 min" in line and "8.0" in line
+    assert not any(ln.startswith("keep:") for ln in lines)
+
+
+def test_verdict_reports_catching_up_when_too_hot_as_a_note():
+    kept = ramp_near(1100.0, 0.0, 0.0, 1.0, n=500)
+    hot = ramp_near(1100.0, 0.0, 9.0, 0.0, n=300, catching_up=1)
+    lines = af.verdict(af.band_report(kept), None, GAINS, af.catching_up_by_band(kept + hot))
+    assert any(ln.startswith("note:") and "too hot" in ln and "10 min" in ln for ln in lines)
+
+
+def test_verdict_ignores_a_few_seconds_of_catching_up():
+    kept = ramp_near(1100.0, 0.0, 0.0, 1.0, n=500)
+    brief = ramp_near(1100.0, 0.0, -8.0, 2.0, n=10, catching_up=1)
+    lines = af.verdict(af.band_report(kept), None, GAINS, af.catching_up_by_band(kept + brief))
+    assert lines[0].startswith("keep:")
+
+
+def test_main_reports_catching_up_from_the_database(tmp_path, capsys):
+    path = str(tmp_path / "t.db")
+    db = FiringDb(path, prune_on_start=False)
+    for k in range(60):
+        db.record_state(make_state(5000.0, 2.0 * k, temp=1100.0, target=1100.0))
+    for k in range(60, 180):
+        db.record_state(make_state(5000.0, 2.0 * k, temp=1092.0, target=1100.0, catching_up=True))
+    db.close()
+    assert af.main(["--db", path, "--id", "1"]) == 0
+    out = capsys.readouterr().out
+    assert any(ln.startswith("limit:") for ln in out.splitlines())
+    assert not any(ln.startswith("keep:") for ln in out.splitlines())
+
+
+# ---- review fix: the database stores the controller's display scale ----
+
+
+def fahrenheit(c):
+    return c * 1.8 + 32.0
+
+
+def f_samples(n=120):
+    out = []
+    for k in range(n):
+        err_c = 2.0 * ((-1) ** k)
+        out.append(
+            sample(
+                2.0 * k,
+                temp=fahrenheit(250.0 - err_c),
+                target=fahrenheit(250.0),
+                err=err_c * 1.8,
+                ed=0.5 * 1.8 * ((-1) ** k),
+                p=47.7 * err_c * 1.8,
+                d=1664.5 * 0.5 * 1.8 * ((-1) ** k),
+            )
+        )
+    return out
+
+
+def test_to_celsius_converts_temperatures_and_differences():
+    (s,) = af.to_celsius([sample(0, temp=212.0, target=212.0, err=1.8, ed=0.9, p=18.0, d=9.0)], "f")
+    assert (s["temp"], s["target"]) == (pytest.approx(100.0), pytest.approx(100.0))
+    assert (s["err"], s["ed"], s["p"], s["d"]) == pytest.approx((1.0, 0.5, 10.0, 5.0))
+
+
+def test_to_celsius_leaves_celsius_alone_and_does_not_mutate():
+    original = [sample(0, temp=212.0)]
+    assert af.to_celsius(original, "c") == original
+    af.to_celsius(original, "f")
+    assert original[0]["temp"] == 212.0
+
+
+def test_fahrenheit_record_gives_celsius_bands_and_the_same_gains():
+    samples = af.to_celsius(f_samples(), "f")
+    (b,) = af.band_report(samples)
+    assert (b["lo"], b["hi"]) == (200.0, 300.0)
+    assert b["rms"] == pytest.approx(2.0)
+    g = af.infer_gains(samples)
+    assert g["kp"] == pytest.approx(47.7, rel=0.005)
+    assert g["kd"] == pytest.approx(1664.5, rel=0.005)
+
+
+def test_parse_temp_scale_reads_the_setting():
+    assert af.parse_temp_scale('temp_scale = "f"  # c = Celsius | f = Fahrenheit\n') == "f"
+    assert af.parse_temp_scale("x = 1\ntemp_scale = 'C'\n") == "c"
+    assert af.parse_temp_scale("x = 1\n") is None
+    assert af.parse_temp_scale("temp_scale = 'k'\n") is None
+
+
+def make_f_db(path):
+    db = FiringDb(path, prune_on_start=False)
+    for k in range(60):
+        db.record_state(
+            make_state(5000.0, 2.0 * k, temp=fahrenheit(250.0), target=fahrenheit(250.0))
+        )
+    db.close()
+
+
+def test_main_scale_f_labels_celsius_and_says_it_converted(tmp_path, capsys):
+    path = str(tmp_path / "t.db")
+    make_f_db(path)
+    assert af.main(["--db", path, "--id", "1", "--scale", "f"]) == 0
+    out = capsys.readouterr().out
+    assert "converted from Fahrenheit" in out
+    assert "200-300" in out
+
+
+def test_main_reads_the_scale_from_the_config_next_to_the_database(tmp_path, capsys):
+    (tmp_path / "db").mkdir()
+    (tmp_path / "config.py").write_text('temp_scale = "f"\n')
+    path = str(tmp_path / "db" / "firings.db")
+    make_f_db(path)
+    assert af.main(["--db", path, "--id", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "converted from Fahrenheit" in out and "200-300" in out
+
+
+def test_main_assumes_celsius_when_it_cannot_tell_and_says_so(tmp_path, capsys):
+    path = str(tmp_path / "t.db")
+    make_f_db(path)
+    assert af.main(["--db", path, "--id", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "assumed" in out and "--scale" in out

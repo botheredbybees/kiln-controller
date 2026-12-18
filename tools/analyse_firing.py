@@ -23,6 +23,7 @@ reports measurements, and gives numbers only where the record supports them.
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -171,7 +172,7 @@ def find_corners(samples):
 def band_report(samples, width=100.0):
     """per band of target temperature (each `width` C wide, lowest first),
     for the samples given (pass usable() output): the number of samples, the
-    rms of temp - target, the worst over and under (never the wrong sign),
+    rms and mean of temp - target, the worst over and under (never the wrong sign),
     the mean duty, the share of samples full on and off, and the largest
     positive error in the CORNER_WINDOW after each corner in the band
     (None if the band has no corner). Bands the run never visited are left out."""
@@ -203,6 +204,7 @@ def band_report(samples, width=100.0):
                 "rms": (sum(e * e for e in errs) / n) ** 0.5,
                 "worst_over": max(0.0, max(errs)),
                 "worst_under": min(0.0, min(errs)),
+                "mean_error": sum(errs) / n,
                 "mean_duty": sum(duties) / n,
                 "pct_full_on": 100.0 * sum(d > SATURATED_ON for d in duties) / n,
                 "pct_off": 100.0 * sum(d < SATURATED_OFF for d in duties) / n,
@@ -309,16 +311,40 @@ def _label(b):
     return "%d to %d C" % (b["lo"], b["hi"])
 
 
-def verdict(bands, hunting, gains):
+CATCH_MIN = 120.0  # s of catching up in a band before it is reported
+COOLING_OFF = 50.0  # % of samples with the elements off that makes an overshoot "cooling"
+
+
+def catching_up_by_band(samples, width=100.0):
+    """the time the schedule was held while the kiln caught up, by band of
+    target: {band_lo: {"seconds", "mean_error"}} (mean_error is temp - target,
+    negative when the kiln was behind). usable() leaves these samples out of
+    the tracking statistics, so they are counted here from the whole record."""
+    acc = {}
+    for s in samples:
+        if s.get("state") != "RUNNING" or not s.get("catching_up") or not (s.get("dt") or 0) > 0:
+            continue
+        lo = (s["target"] // width) * width
+        a = acc.setdefault(lo, [0.0, 0.0, 0])
+        a[0] += s["dt"]
+        a[1] += s["temp"] - s["target"]
+        a[2] += 1
+    return {lo: {"seconds": a[0], "mean_error": a[1] / a[2]} for lo, a in acc.items()}
+
+
+def verdict(bands, hunting, gains, catching=None):
     """what to make of the report, one line each, prefixed by kind:
-    keep (nothing to change), limit (the kiln cannot go that fast, which no
-    gain fixes), check (loose tracking: a tune would measure it), hunting,
-    and note. These thresholds are this tool's own calls, not measurements.
-    Numbers about the kiln are read off the record; the only gain it ever
-    suggests is cutting kp by a third when the output is hunting, and it
-    says that is a rule of thumb."""
-    if not bands:
+    limit (the kiln could not keep up, which no gain fixes), check (loose
+    tracking that is neither lag nor cooling: a tune would measure it),
+    hunting, keep (nothing points at the gains), and note. These thresholds
+    are this tool's own calls, not measurements. Numbers about the kiln are
+    read off the record; the only gain it ever suggests is cutting kp by a
+    third when the output is hunting, and it says that is a rule of thumb.
+    `catching` is catching_up_by_band(): time the schedule was held."""
+    catching = catching or {}
+    if not bands and not catching:
         return ["no verdict: no usable samples to judge"]
+    width = (bands[0]["hi"] - bands[0]["lo"]) if bands else 100.0
     findings = []
     notes = []
     for b in bands:
@@ -327,29 +353,54 @@ def verdict(bands, hunting, gains):
                 "note: %s: fewer than %d samples, not judged." % (_label(b), MIN_BAND_SAMPLES)
             )
             continue
-        if b["worst_under"] < LAG_UNDER and b["pct_full_on"] > LAG_FULL_ON:
-            findings.append(
-                "limit: %s: the probe fell %.1f C under target with the elements full on %.0f%% "
-                "of the time, so the kiln cannot climb that fast here. Gains cannot fix that: "
-                "slow the ramp in this band or check the elements."
-                % (_label(b), -b["worst_under"], b["pct_full_on"])
-            )
-        elif b["rms"] > FLAG_RMS:
-            findings.append(
-                "check: %s: rms error %.1f C (over %.1f, under %.1f), looser than %.1f C. The "
-                "gains may not suit this band; a tune with its target near %d C would measure "
-                "it (the tuner's kp scales with the span of the test)."
-                % (_label(b), b["rms"], b["worst_over"], -b["worst_under"], FLAG_RMS, b["hi"])
-            )
+        if b["rms"] > FLAG_RMS:
+            if b["mean_error"] < 0 and b["pct_full_on"] > LAG_FULL_ON:
+                findings.append(
+                    "limit: %s: the elements were full on %.0f%% of the time and the probe averaged "
+                    "%.1f C under target, so the kiln cannot climb that fast here. Gains cannot "
+                    "fix that: slow the ramp in this band or check the elements."
+                    % (_label(b), b["pct_full_on"], -b["mean_error"])
+                )
+            elif b["mean_error"] > 0 and b["pct_off"] > COOLING_OFF:
+                notes.append(
+                    "note: %s: the probe averaged %.1f C over target with the elements off %.0f%% "
+                    "of the time: the kiln was cooling more slowly than the profile asks. That is "
+                    "its heat loss, not the gains." % (_label(b), b["mean_error"], b["pct_off"])
+                )
+            else:
+                findings.append(
+                    "check: %s: rms error %.1f C (over %.1f, under %.1f), looser than %.1f C. The "
+                    "gains may not suit this band; a tune with its target near %d C would measure "
+                    "it (the tuner's kp scales with the span of the test)."
+                    % (_label(b), b["rms"], b["worst_over"], -b["worst_under"], FLAG_RMS, b["hi"])
+                )
         if b["corner_overshoot"] is not None and b["corner_overshoot"] > CORNER_NOTE:
             notes.append(
                 "note: %s: %.1f C over target after a corner in the profile."
                 % (_label(b), b["corner_overshoot"])
             )
+    for lo in sorted(catching):
+        c = catching[lo]
+        if c["seconds"] < CATCH_MIN:
+            continue
+        label = "%d to %d C" % (lo, lo + width)
+        if c["mean_error"] < 0:
+            findings.append(
+                "limit: %s: the schedule was held for %.0f min while the kiln caught up (it averaged "
+                "%.1f C under target with the elements full on), so the kiln could not follow the "
+                "profile there. Gains cannot fix that."
+                % (label, c["seconds"] / 60.0, -c["mean_error"])
+            )
+        else:
+            notes.append(
+                "note: %s: the schedule was held for %.0f min because the kiln was too hot (%.1f C "
+                "over target on average), usually the kiln cooling more slowly than a drop in the "
+                "profile asks." % (label, c["seconds"] / 60.0, c["mean_error"])
+            )
     if hunting:
         line = (
             "hunting: the error swung about zero for %.0f cycles of %.0f s with a peak of %.1f C "
-            "(measured, between %.0f s and %.0f s)."
+            "(derived from the record, between %.0f s and %.0f s)."
             % (
                 hunting["cycles"],
                 hunting["period_s"],
@@ -378,13 +429,72 @@ def verdict(bands, hunting, gains):
             return ["no verdict: no band has enough samples to judge"] + notes
         worst = max(b["rms"] for b in judged)
         findings.append(
-            "keep: tracking stayed within an rms of %.1f C in every band and nothing was "
-            "hunting, so this record gives no reason to change the gains." % worst
+            "keep: nothing here points at the gains (worst band rms %.1f C; anything over %.1f C "
+            "is explained in the notes below)." % (worst, FLAG_RMS)
         )
     return findings + notes
 
 
-def format_report(data, kept, counts, gains, bands, hunting):
+F_TO_C = 1.8
+
+
+def to_celsius(samples, scale):
+    """the controller records everything in its display scale (config
+    temp_scale): temperatures, and the error, error rate, p and d as
+    differences. Convert a Fahrenheit record to Celsius so the labels and
+    thresholds in this tool are right; a Celsius record is returned as it is.
+    Returns new dicts and leaves the input alone."""
+    if scale != "f":
+        return samples
+    out = []
+    for s in samples:
+        c = dict(s)
+        for key in ("temp", "target"):
+            if c.get(key) is not None:
+                c[key] = (c[key] - 32.0) / F_TO_C
+        for key in ("err", "ed", "p", "d"):
+            if c.get(key) is not None:
+                c[key] = c[key] / F_TO_C
+        out.append(c)
+    return out
+
+
+def parse_temp_scale(text):
+    """ "c" or "f" from a config.py's temp_scale setting, else None"""
+    m = re.search(r"^\s*temp_scale\s*=\s*['\"]([A-Za-z])['\"]", text, re.MULTILINE)
+    if m and m.group(1).lower() in ("c", "f"):
+        return m.group(1).lower()
+    return None
+
+
+def find_scale(args):
+    """(scale, where it came from): --scale if given, else the config.py
+    next to the database or the controller's config editor, else Celsius
+    assumed (the database does not record the scale)"""
+    if args.scale:
+        return args.scale, "given with --scale"
+    text = None
+    try:
+        if args.db:
+            path = os.path.join(os.path.dirname(os.path.abspath(args.db)), "..", "config.py")
+            with open(path) as f:
+                text = f.read()
+        else:
+            url = "%s/api/config/editor" % args.url.rstrip("/")
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                text = resp.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        pass
+    found = parse_temp_scale(text) if text else None
+    if found:
+        return found, "from the controller's config"
+    return (
+        "c",
+        "assumed: the database does not record it; pass --scale f if the controller shows Fahrenheit",
+    )
+
+
+def format_report(data, kept, counts, gains, bands, hunting, catching, scale_line):
     firing = data["firing"]
     lines = []
     started = firing.get("started_wall")
@@ -417,6 +527,7 @@ def format_report(data, kept, counts, gains, bands, hunting):
         )
     else:
         lines.append("gains in force: not enough samples inside the PID window to read them back")
+    lines.append(scale_line)
     lines.append("")
     lines.append("band (C)      n    rms   over  under   duty  full-on    off  corner")
     for b in bands:
@@ -440,7 +551,7 @@ def format_report(data, kept, counts, gains, bands, hunting):
         "(bands are by target; over and under are the worst temp - target in C; duty is the share of time the elements were on)"
     )
     lines.append("")
-    lines.extend(verdict(bands, hunting, gains))
+    lines.extend(verdict(bands, hunting, gains, catching))
     return lines
 
 
@@ -453,20 +564,34 @@ def main(argv=None):
     src.add_argument("--url", help="the controller's address, e.g. http://192.168.1.22:9099")
     ap.add_argument("--id", type=int, required=True, help="firing id")
     ap.add_argument("--width", type=float, default=100.0, help="band width in C (default 100)")
+    ap.add_argument(
+        "--scale",
+        choices=("c", "f"),
+        help="the controller's temp_scale (default: read from its config, else Celsius)",
+    )
     args = ap.parse_args(argv)
     try:
         data = load_from_db(args.db, args.id) if args.db else load_from_api(args.url, args.id)
     except (LookupError, OSError, sqlite3.DatabaseError, ValueError) as e:
         print("error: %s" % e, file=sys.stderr)
         return 1
-    kept, counts = usable(data["samples"], data["firing"].get("totaltime"))
+    scale, source = find_scale(args)
+    samples = to_celsius(data["samples"], scale)
+    if scale == "f":
+        scale_line = (
+            "temperature scale: Fahrenheit (%s), converted from Fahrenheit to Celsius here" % source
+        )
+    else:
+        scale_line = "temperature scale: Celsius (%s)" % source
+    kept, counts = usable(samples, data["firing"].get("totaltime"))
     if not kept:
         print("error: firing %s has no usable samples" % args.id, file=sys.stderr)
         return 1
     gains = infer_gains(kept)
     bands = band_report(kept, args.width)
     hunting = detect_hunting(kept)
-    print("\n".join(format_report(data, kept, counts, gains, bands, hunting)))
+    catching = catching_up_by_band(samples, args.width)
+    print("\n".join(format_report(data, kept, counts, gains, bands, hunting, catching, scale_line)))
     return 0
 
 
