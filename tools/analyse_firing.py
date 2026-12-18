@@ -58,3 +58,66 @@ def load_from_api(base_url, firing_id):
     if not body.get("success") or not isinstance(body.get("samples"), list):
         raise LookupError("no firing %s at %s" % (firing_id, base_url))
     return {"firing": body.get("firing") or {}, "samples": body["samples"]}
+
+
+MIN_GAIN_SAMPLES = 50  # fewer usable samples than this and a gain is not reported
+PID_WINDOW = 5.0  # C; the controller's pid_control_window is 6, stay inside it
+
+
+def usable(samples):
+    """the samples that say how the controller tracked: state RUNNING, not
+    catching up, a positive dt, and no rise in the thermocouple error count
+    (temp_errors is a rolling count, so a rise marks a new fault). Returns
+    (kept, counts) where counts says why the others were dropped."""
+    counts = {
+        "total": len(samples),
+        "not_running": 0,
+        "catching_up": 0,
+        "sensor_errors": 0,
+        "bad_dt": 0,
+    }
+    kept = []
+    prev_errors = None
+    for s in samples:
+        errors = s.get("temp_errors") or 0
+        rose = prev_errors is not None and errors > prev_errors
+        prev_errors = errors
+        if s.get("state") != "RUNNING":
+            counts["not_running"] += 1
+        elif not (s.get("dt") or 0) > 0:
+            counts["bad_dt"] += 1
+        elif s.get("catching_up"):
+            counts["catching_up"] += 1
+        elif rose:
+            counts["sensor_errors"] += 1
+        else:
+            kept.append(s)
+    return kept, counts
+
+
+def _median(values):
+    values = sorted(values)
+    mid = len(values) // 2
+    return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2.0
+
+
+def infer_gains(samples):
+    """the kp and kd the controller was running with, read back from the
+    record: p = kp * error and d = kd * error_rate, so their ratios give the
+    gains. The firing row's own kp, ki and kd are empty. Only samples inside
+    the PID window count (outside it the controller does no PID and p and d
+    are zero) and ones with an error or rate large enough to divide by."""
+    kp_ratios = []
+    kd_ratios = []
+    for s in samples:
+        err, ed, p, d = s.get("err"), s.get("ed"), s.get("p"), s.get("d")
+        if err is not None and p and 0.05 <= abs(err) < PID_WINDOW:
+            kp_ratios.append(p / err)
+        if err is not None and ed is not None and d and abs(err) < PID_WINDOW and abs(ed) >= 0.005:
+            kd_ratios.append(d / ed)
+    return {
+        "kp": _median(kp_ratios) if len(kp_ratios) >= MIN_GAIN_SAMPLES else None,
+        "kd": _median(kd_ratios) if len(kd_ratios) >= MIN_GAIN_SAMPLES else None,
+        "n_kp": len(kp_ratios),
+        "n_kd": len(kd_ratios),
+    }
