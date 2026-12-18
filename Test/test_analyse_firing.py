@@ -216,3 +216,85 @@ def test_infer_gains_not_enough_data_returns_none():
 
 def test_infer_gains_empty_list_does_not_divide_by_zero():
     assert af.infer_gains([]) == {"kp": None, "kd": None, "n_kp": 0, "n_kd": 0}
+
+
+def ramp_with_hold(error_at):
+    """target climbs 200 -> 250 C at 0.05 C/s for 1000 s then holds; the probe
+    error is error_at(runtime), a corner at runtime 1000"""
+    out = []
+    for k in range(0, 1001):
+        t = 2.0 * k
+        target = min(250.0, 200.0 + 0.05 * t)
+        out.append(sample(t, temp=target + error_at(t), target=target))
+    return out
+
+
+def test_band_report_rms_and_extremes():
+    errors = [1.0, -1.0, 1.0, -1.0, 2.0, -3.0]
+    samples = [sample(2.0 * k, temp=250.0 + e, target=250.0) for k, e in enumerate(errors)]
+    (band,) = af.band_report(samples)
+    assert (band["lo"], band["hi"], band["n"]) == (200.0, 300.0, 6)
+    assert band["rms"] == pytest.approx((sum(e * e for e in errors) / 6) ** 0.5)
+    assert band["worst_over"] == 2.0
+    assert band["worst_under"] == -3.0
+
+
+def test_band_report_worst_values_never_flip_sign():
+    samples = [sample(2.0 * k, temp=250.5, target=250.0) for k in range(5)]
+    (band,) = af.band_report(samples)
+    assert band["worst_under"] == 0.0 and band["worst_over"] == 0.5
+
+
+def test_band_report_skips_unvisited_bands():
+    samples = [sample(2.0 * k, temp=400.0 + 0.5 * k, target=400.0 + 0.5 * k) for k in range(150)]
+    bands = af.band_report(samples)  # 400 to 474.5 C
+    assert [b["lo"] for b in bands] == [400.0]
+    samples += [sample(400.0 + 2.0 * k, temp=550.0, target=550.0) for k in range(10)]
+    assert [b["lo"] for b in af.band_report(samples)] == [400.0, 500.0]
+
+
+def test_band_report_empty_gives_no_bands():
+    assert af.band_report([]) == []
+
+
+def test_band_report_mean_duty_and_saturation():
+    samples = [sample(2.0 * k, heat=2.0) for k in range(10)]  # on for the whole 2 s
+    samples += [sample(20.0 + 2.0 * k, heat=0.0) for k in range(10)]
+    samples += [sample(40.0 + 2.0 * k, heat=1.0) for k in range(20)]  # half on
+    (band,) = af.band_report(samples)
+    assert band["mean_duty"] == pytest.approx((10 * 1.0 + 10 * 0.0 + 20 * 0.5) / 40)
+    assert band["pct_full_on"] == pytest.approx(25.0)
+    assert band["pct_off"] == pytest.approx(25.0)
+
+
+def test_band_report_duty_is_clipped_to_one():
+    samples = [sample(2.0 * k, heat=2.3) for k in range(4)]  # heat can exceed dt slightly
+    (band,) = af.band_report(samples)
+    assert band["mean_duty"] == 1.0
+
+
+def test_corner_overshoot_found_after_slope_change():
+    def error_at(t):
+        if 90 <= t < 110:
+            return 5.0  # on the ramp, before the corner: not an overshoot of the corner
+        if 1100 <= t < 1120:
+            return 3.0  # 100 s after the corner at 1000 s
+        return 0.0
+
+    (band,) = af.band_report(ramp_with_hold(error_at))
+    assert band["worst_over"] == 5.0
+    assert band["corner_overshoot"] == 3.0
+
+
+def test_corner_overshoot_ignores_errors_long_after_the_corner():
+    def error_at(t):
+        return 4.0 if 1800 <= t < 1820 else 0.0  # 800 s after the corner
+
+    (band,) = af.band_report(ramp_with_hold(error_at))
+    assert band["corner_overshoot"] == 0.0
+
+
+def test_corner_overshoot_is_none_without_a_corner():
+    samples = [sample(2.0 * k, temp=200.0 + 0.1 * k, target=200.0 + 0.1 * k) for k in range(400)]
+    (band,) = af.band_report(samples)
+    assert band["corner_overshoot"] is None

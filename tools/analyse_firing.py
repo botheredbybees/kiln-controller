@@ -121,3 +121,83 @@ def infer_gains(samples):
         "n_kp": len(kp_ratios),
         "n_kd": len(kd_ratios),
     }
+
+
+CORNER_SPAN = 300.0  # s of target looked at on each side of a point
+CORNER_MIN_SLOPE = 0.002  # C/s (7 C/h): a slope below this is a hold, not a ramp
+CORNER_WINDOW = 600.0  # s after a corner in which an overshoot counts as the corner's
+SATURATED_ON = 0.98  # duty above this counts as full on
+SATURATED_OFF = 0.02  # duty below this counts as off
+
+
+def duty(s):
+    """the share of the sample's period the elements were on, 0 to 1"""
+    return min(1.0, max(0.0, (s.get("heat") or 0.0) / s["dt"]))
+
+
+def find_corners(samples):
+    """runtimes (seconds) where the target stops climbing: the slope over the
+    CORNER_SPAN before a point is a real ramp and the slope over the span
+    after it is under half of that. A corner shows up as a run of adjacent
+    points, so only the first of each run (600 s apart at least) is kept."""
+    corners = []
+    j = 0  # first index at or after t - span
+    m = 0  # last index at or before t + span
+    for k, s in enumerate(samples):
+        t = s["runtime"]
+        while samples[j]["runtime"] < t - CORNER_SPAN:
+            j += 1
+        while m + 1 < len(samples) and samples[m + 1]["runtime"] <= t + CORNER_SPAN:
+            m += 1
+        if j >= k or m <= k:
+            continue
+        before = (s["target"] - samples[j]["target"]) / (t - samples[j]["runtime"])
+        after = (samples[m]["target"] - s["target"]) / (samples[m]["runtime"] - t)
+        if before > CORNER_MIN_SLOPE and after < 0.5 * before:
+            if not corners or t - corners[-1] >= CORNER_WINDOW:
+                corners.append(t)
+    return corners
+
+
+def band_report(samples, width=100.0):
+    """per band of target temperature (each `width` C wide, lowest first),
+    for the samples given (pass usable() output): the number of samples, the
+    rms of temp - target, the worst over and under (never the wrong sign),
+    the mean duty, the share of samples full on and off, and the largest
+    positive error in the CORNER_WINDOW after each corner in the band
+    (None if the band has no corner). Bands the run never visited are left out."""
+    by_band = {}
+    for s in samples:
+        lo = (s["target"] // width) * width
+        by_band.setdefault(lo, []).append(s)
+    corners = find_corners(samples)
+    out = []
+    for lo in sorted(by_band):
+        rows = by_band[lo]
+        errs = [r["temp"] - r["target"] for r in rows]
+        duties = [duty(r) for r in rows]
+        n = len(rows)
+        overshoot = None
+        for tc in corners:
+            at = next((r for r in samples if r["runtime"] >= tc), None)
+            if at is None or (at["target"] // width) * width != lo:
+                continue
+            after = [
+                r["temp"] - r["target"] for r in samples if tc <= r["runtime"] <= tc + CORNER_WINDOW
+            ]
+            overshoot = max(overshoot or 0.0, max(after + [0.0]))
+        out.append(
+            {
+                "lo": lo,
+                "hi": lo + width,
+                "n": n,
+                "rms": (sum(e * e for e in errs) / n) ** 0.5,
+                "worst_over": max(0.0, max(errs)),
+                "worst_under": min(0.0, min(errs)),
+                "mean_duty": sum(duties) / n,
+                "pct_full_on": 100.0 * sum(d > SATURATED_ON for d in duties) / n,
+                "pct_off": 100.0 * sum(d < SATURATED_OFF for d in duties) / n,
+                "corner_overshoot": overshoot,
+            }
+        )
+    return out
