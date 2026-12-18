@@ -17,6 +17,7 @@ A spike on firing 4 (the 400 to 550 C run, tuned gains, tracking within 1 C) fit
 
 ## Non-goals and anti-goals
 
+- The database holds the controller's display scale, so the tool reads `temp_scale` (the config next to the database, or `/api/config/editor`, or `--scale`) and converts to Celsius; it says which it used.
 - No model fitting for gains. No writes to `config.py`, the database or the Pi. No new dependencies.
 - It must never present an estimate as a measured value, and every number it prints says what it came from.
 

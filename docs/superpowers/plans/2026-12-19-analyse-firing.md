@@ -14,7 +14,7 @@
 
 - Standard library only; no new dependency, no numpy.
 - Read-only: open the database with `file:...?mode=ro`, never write to `config.py`, the database or the Pi.
-- Temperatures in the database are Celsius; print `C`.
+- The database stores the controller's display scale (`temp_scale`), not Celsius: temperatures, and the error, error rate, p and d as differences. The tool converts a Fahrenheit record to Celsius and prints `C` (found by the whole-branch review).
 - Every printed number says what it came from (measured, inferred from the record, or the tool's threshold).
 - Sample keys: `runtime, temp, target, state, heat, dt, err, ed, p, i, d, pid, out, catching_up, temp_errors`. `heat` is seconds of element on-time within `dt`, so duty = `heat / dt`.
 - Conventional Commits; commit email as configured; end commits with the two attribution lines.
