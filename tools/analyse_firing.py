@@ -68,17 +68,20 @@ MIN_GAIN_SAMPLES = 50  # fewer usable samples than this and a gain is not report
 PID_WINDOW = 5.0  # C; the controller's pid_control_window is 6, stay inside it
 
 
-def usable(samples):
+def usable(samples, totaltime=None):
     """the samples that say how the controller tracked: state RUNNING, not
     catching up, a positive dt, and no rise in the thermocouple error count
-    (temp_errors is a rolling count, so a rise marks a new fault). Returns
-    (kept, counts) where counts says why the others were dropped."""
+    (temp_errors is a rolling count, so a rise marks a new fault). With a
+    totaltime, samples past the end of the schedule are dropped too: the
+    controller can log one more RUNNING sample with target 0 after it.
+    Returns (kept, counts) where counts says why the others were dropped."""
     counts = {
         "total": len(samples),
         "not_running": 0,
         "catching_up": 0,
         "sensor_errors": 0,
         "bad_dt": 0,
+        "after_end": 0,
     }
     kept = []
     prev_errors = None
@@ -88,6 +91,8 @@ def usable(samples):
         prev_errors = errors
         if s.get("state") != "RUNNING":
             counts["not_running"] += 1
+        elif totaltime and s["runtime"] > totaltime:
+            counts["after_end"] += 1
         elif not (s.get("dt") or 0) > 0:
             counts["bad_dt"] += 1
         elif s.get("catching_up"):
@@ -296,6 +301,7 @@ FLAG_RMS = 2.0  # C; a band tracking looser than this is flagged
 LAG_UNDER = -5.0  # C; this far under target ...
 LAG_FULL_ON = 50.0  # ... with the elements full on this much of the time is a power limit
 CORNER_NOTE = 5.0  # C; a corner overshoot bigger than this is mentioned
+MIN_BAND_SAMPLES = 30  # a band with fewer samples (about a minute) is not judged
 KP_CUT = 2.0 / 3.0  # the one rule of thumb: cut kp by a third when it is hunting
 
 
@@ -316,6 +322,11 @@ def verdict(bands, hunting, gains):
     findings = []
     notes = []
     for b in bands:
+        if b["n"] < MIN_BAND_SAMPLES:
+            notes.append(
+                "note: %s: fewer than %d samples, not judged." % (_label(b), MIN_BAND_SAMPLES)
+            )
+            continue
         if b["worst_under"] < LAG_UNDER and b["pct_full_on"] > LAG_FULL_ON:
             findings.append(
                 "limit: %s: the probe fell %.1f C under target with the elements full on %.0f%% "
@@ -362,7 +373,10 @@ def verdict(bands, hunting, gains):
             % MIN_GAIN_SAMPLES
         )
     if not findings:
-        worst = max(b["rms"] for b in bands)
+        judged = [b for b in bands if b["n"] >= MIN_BAND_SAMPLES]
+        if not judged:
+            return ["no verdict: no band has enough samples to judge"] + notes
+        worst = max(b["rms"] for b in judged)
         findings.append(
             "keep: tracking stayed within an rms of %.1f C in every band and nothing was "
             "hunting, so this record gives no reason to change the gains." % worst
@@ -445,7 +459,7 @@ def main(argv=None):
     except (LookupError, OSError, sqlite3.DatabaseError, ValueError) as e:
         print("error: %s" % e, file=sys.stderr)
         return 1
-    kept, counts = usable(data["samples"])
+    kept, counts = usable(data["samples"], data["firing"].get("totaltime"))
     if not kept:
         print("error: firing %s has no usable samples" % args.id, file=sys.stderr)
         return 1

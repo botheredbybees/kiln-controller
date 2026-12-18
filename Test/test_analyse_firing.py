@@ -162,6 +162,7 @@ def test_usable_drops_idle_and_catching_up_samples():
         "catching_up": 1,
         "sensor_errors": 0,
         "bad_dt": 1,
+        "after_end": 0,
     }
     assert sum(counts.values()) - counts["total"] + len(kept) == counts["total"]
 
@@ -452,7 +453,8 @@ def test_main_prints_report_for_db(db_path, capsys):
     assert "cone-6" in out
     assert "band" in out
     assert "5 of 5 samples" in out
-    assert any(ln.startswith("keep:") for ln in out.splitlines())
+    # five samples are too few to judge a band
+    assert any(ln.startswith("no verdict:") for ln in out.splitlines())
 
 
 def test_main_unknown_id_exits_1_with_a_one_line_error(db_path, capsys):
@@ -478,3 +480,40 @@ def test_main_unreachable_controller_exits_1(capsys, monkeypatch):
     monkeypatch.setattr(af.urllib.request, "urlopen", refuse)
     assert af.main(["--url", "http://pi:9099", "--id", "1"]) == 1
     assert capsys.readouterr().err.startswith("error:")
+
+
+def test_usable_drops_samples_after_the_schedule_end():
+    """the controller can log one more RUNNING sample with target 0 after the
+    schedule ends; a real firing 4 had one, which made a bogus 0 to 100 band"""
+    samples = [sample(0), sample(2), sample(6001, temp=550.0, target=0.0)]
+    kept, counts = af.usable(samples, totaltime=6000.0)
+    assert [s["runtime"] for s in kept] == [0, 2]
+    assert counts["after_end"] == 1
+
+
+def test_usable_without_a_totaltime_keeps_everything_running():
+    kept, counts = af.usable([sample(0), sample(6001)])
+    assert len(kept) == 2 and counts["after_end"] == 0
+
+
+def test_verdict_does_not_judge_a_band_with_too_few_samples():
+    thin = band(0, rms=550.0)
+    thin["n"] = 1
+    lines = af.verdict([thin, band(400)], None, GAINS)
+    assert lines[0].startswith("keep:")
+    assert any("fewer than" in ln and "0 to 100" in ln for ln in lines)
+
+
+def test_main_ignores_the_stray_sample_after_the_end(tmp_path, capsys):
+    path = str(tmp_path / "t.db")
+    db = FiringDb(path, prune_on_start=False)
+    for k in range(40):
+        db.record_state(make_state(5000.0, 2.0 * k, temp=300.0, target=300.0))
+    stray = make_state(5000.0, 2000.0, temp=300.0, target=0.0)
+    stray["totaltime"] = 1000
+    db.record_state(stray)
+    db.close()
+    assert af.main(["--db", path, "--id", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "0-100" not in out
+    assert any(ln.startswith("keep:") for ln in out.splitlines())
