@@ -713,3 +713,35 @@ def test_main_assumes_celsius_when_it_cannot_tell_and_says_so(tmp_path, capsys):
     assert af.main(["--db", path, "--id", "1"]) == 0
     out = capsys.readouterr().out
     assert "assumed" in out and "--scale" in out
+
+
+# ---- integral windup: found on firing 5 (the integral term reached 1318) ----
+
+
+def swing_with_integral(i_value, n=400):
+    """error alternating +-3 C with the elements half on: loose tracking that
+    is neither a power limit nor passive cooling"""
+    return [
+        sample(2.0 * k, temp=1150.0 + 3.0 * ((-1) ** k), target=1150.0, heat=1.0, i=i_value)
+        for k in range(n)
+    ]
+
+
+def test_band_report_has_the_largest_integral_term():
+    samples = [sample(2.0 * k, i=-250.0 if k == 3 else 40.0) for k in range(10)]
+    (b,) = af.band_report(samples)
+    assert b["max_i"] == 250.0
+
+
+def test_verdict_names_integral_windup_instead_of_a_tune():
+    lines = af.verdict(af.band_report(swing_with_integral(1318.0)), None, GAINS)
+    (line,) = [ln for ln in lines if ln.startswith("windup:")]
+    assert "1100 to 1200" in line and "1318" in line and "100" in line
+    assert "re-tune" in line
+    assert not any(ln.startswith("check:") for ln in lines)
+
+
+def test_verdict_with_a_normal_integral_term_still_says_check():
+    lines = af.verdict(af.band_report(swing_with_integral(60.0)), None, GAINS)
+    assert any(ln.startswith("check:") for ln in lines)
+    assert not any(ln.startswith("windup:") for ln in lines)

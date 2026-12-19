@@ -205,6 +205,7 @@ def band_report(samples, width=100.0):
                 "worst_over": max(0.0, max(errs)),
                 "worst_under": min(0.0, min(errs)),
                 "mean_error": sum(errs) / n,
+                "max_i": max(abs(r.get("i") or 0.0) for r in rows),
                 "mean_duty": sum(duties) / n,
                 "pct_full_on": 100.0 * sum(d > SATURATED_ON for d in duties) / n,
                 "pct_off": 100.0 * sum(d < SATURATED_OFF for d in duties) / n,
@@ -304,6 +305,7 @@ LAG_UNDER = -5.0  # C; this far under target ...
 LAG_FULL_ON = 50.0  # ... with the elements full on this much of the time is a power limit
 CORNER_NOTE = 5.0  # C; a corner overshoot bigger than this is mentioned
 MIN_BAND_SAMPLES = 30  # a band with fewer samples (about a minute) is not judged
+WINDUP_I = 150.0  # the whole PID output range is +-100; an integral term past this is windup
 KP_CUT = 2.0 / 3.0  # the one rule of thumb: cut kp by a third when it is hunting
 
 
@@ -334,8 +336,9 @@ def catching_up_by_band(samples, width=100.0):
 
 def verdict(bands, hunting, gains, catching=None):
     """what to make of the report, one line each, prefixed by kind:
-    limit (the kiln could not keep up, which no gain fixes), check (loose
-    tracking that is neither lag nor cooling: a tune would measure it),
+    limit (the kiln could not keep up, which no gain fixes), windup (loose
+    tracking with a huge integral term), check (loose tracking that is
+    neither lag, cooling nor windup: a tune would measure it),
     hunting, keep (nothing points at the gains), and note. These thresholds
     are this tool's own calls, not measurements. Numbers about the kiln are
     read off the record; the only gain it ever suggests is cutting kp by a
@@ -366,6 +369,14 @@ def verdict(bands, hunting, gains, catching=None):
                     "note: %s: the probe averaged %.1f C over target with the elements off %.0f%% "
                     "of the time: the kiln was cooling more slowly than the profile asks. That is "
                     "its heat loss, not the gains." % (_label(b), b["mean_error"], b["pct_off"])
+                )
+            elif b.get("max_i", 0.0) > WINDUP_I:
+                findings.append(
+                    "windup: %s: the integral term reached %.0f (the whole output range is +-100) "
+                    "and the error swung %.1f C over and %.1f C under target. That points to "
+                    "integral windup, which the gains do not cause and a re-tune would not fix: "
+                    "it needs a cap on the integral term in the controller."
+                    % (_label(b), b["max_i"], b["worst_over"], -b["worst_under"])
                 )
             else:
                 findings.append(
