@@ -16,7 +16,7 @@ A personal fork of [jbruce12000/kiln-controller](https://github.com/jbruce12000/
 ```
 make dev-setup                        # venv/ + uv sync (installs uv if missing)
 UV_PROJECT_ENVIRONMENT=venv uv sync   # just the dependencies, into the gitignored venv/
-uv run pytest Test -q                 # full suite (about 1000 tests, about 10 s)
+uv run pytest Test -q                 # full suite (about 1400 tests, about 15 s)
 uv run pytest Test/test_Profile.py -q # one file; add -k name for one test
 uv run ruff check .                   # lint (Pyflakes rules only, line length 100)
 uv run ruff format .                  # formatter
