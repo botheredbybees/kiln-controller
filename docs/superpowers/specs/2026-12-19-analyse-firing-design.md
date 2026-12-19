@@ -1,4 +1,4 @@
-# analyse_firing: a post-firing report and PID verdict (KILN-025)
+# analyse_firing: a post-firing report and PID verdict
 
 ## Intent
 

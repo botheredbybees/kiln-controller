@@ -79,4 +79,4 @@
 ### Task 6: Development and final checks on real data
 
 - [ ] Run `venv/bin/python tools/analyse_firing.py --url http://192.168.1.22:9099 --id 4` and compare with what is known: tracking within 0.23 C under and 0.80 C over after the first 15 minutes, inferred kp near 47.7 and kd near 1664.5. Fix the tool, not the expectations, if they disagree; add a test for any bug found.
-- [ ] After firing 5 has ended and before the controller prunes it: run with `--id 5`, save the output in the tracker comment for KILN-025, and open the PR (not merged by this plan).
+- [ ] After firing 5 has ended and before the controller prunes it: run with `--id 5`, keep the output with the PR description, and open the PR (not merged by this plan).
