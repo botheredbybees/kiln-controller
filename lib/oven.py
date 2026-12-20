@@ -1768,6 +1768,14 @@ class PID:
         else:
             ki = self.ki if self.ki else 1
             self.iterm += error * timeDelta * (1 / ki)
+            # the integral can never usefully ask for more than the whole
+            # output range, so cap it there. outside the window the
+            # controller is on/off and this code does not run, but a kiln at
+            # its power limit sits just inside the window for many minutes:
+            # uncapped, the integral grew past 1300 (output range +-100) and
+            # held the elements full on until the probe was a whole window
+            # over target.
+            self.iterm = sorted([-1 * window_size, self.iterm, window_size])[1]
             if timeDelta > 0:
                 dErr = (error - self.lastErr) / timeDelta
             else:

@@ -239,6 +239,57 @@ def test_pid_never_outputs_negative():
     assert out == 0
 
 
+def _windup_pid(monkeypatch):
+    """the second kiln's tuned gains with a 6 C window (the Pi's config)"""
+    monkeypatch.setattr(config, "temp_scale", "c")
+    monkeypatch.setattr(config, "pid_control_window", 6)
+    pid = PID(ki=2.928, kp=47.687, kd=1664.518)
+    pid.lastNow = datetime.datetime(2020, 1, 1)
+    return pid
+
+
+def _run_error(pid, now, setpoint, errors, step=2):
+    """feed one compute() per error (setpoint - temperature), step seconds apart"""
+    out = None
+    for e in errors:
+        now += datetime.timedelta(seconds=step)
+        out = pid.compute(setpoint, setpoint - e, now)
+    return out, now
+
+
+def test_pid_integral_is_capped_at_the_output_range(monkeypatch):
+    # a kiln at its power limit sits just inside the window for many minutes
+    pid = _windup_pid(monkeypatch)
+    _run_error(pid, pid.lastNow, 1100.0, [5.9] * 600)  # 20 minutes, 6 C behind
+    assert pid.iterm == pytest.approx(100.0)
+    assert pid.pidstats["i"] == pytest.approx(100.0)
+
+
+def test_pid_integral_is_capped_below_too(monkeypatch):
+    pid = _windup_pid(monkeypatch)
+    _run_error(pid, pid.lastNow, 1100.0, [-5.9] * 600)  # 20 minutes, 6 C ahead
+    assert pid.iterm == pytest.approx(-100.0)
+
+
+def test_pid_turns_off_once_the_kiln_catches_up_after_a_long_lag(monkeypatch):
+    """firing 5 of the second kiln: the integral grew to 1321 while the kiln
+    lagged 6 C, and the elements stayed full on until the probe was 6 C over"""
+    pid = _windup_pid(monkeypatch)
+    now = pid.lastNow
+    _, now = _run_error(pid, now, 1150.0, [5.9] * 600)
+    # the kiln then catches up and passes the target over ten minutes
+    errors = [5.9 - 11.4 * k / 299 for k in range(300)]
+    out, now = _run_error(pid, now, 1150.0, errors)
+    assert errors[-1] == pytest.approx(-5.5)
+    assert out == 0
+
+
+def test_pid_integral_below_the_cap_is_unchanged(monkeypatch):
+    pid = _windup_pid(monkeypatch)
+    _run_error(pid, pid.lastNow, 500.0, [1.0] * 20)
+    assert pid.iterm == pytest.approx(1.0 * 2 * 20 / 2.928)
+
+
 def test_pid_time_delta_unaffected_by_dst():
     # PID timeDelta must measure real elapsed time, not naive wall-clock
     # difference. across the spring-forward transition naive subtraction
